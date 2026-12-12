@@ -2,6 +2,13 @@ name: Sync with upstream
 
 # Pulls theperlinproject/perlin main into this repo's main, and never touches custom/.
 # Runs every 6 hours and on demand. Nothing is pushed when there is a real conflict.
+#
+# Two safety rails on top of the merge:
+#   1. Guard step: if the merged tree would change anything under .github/ or any
+#      build or CI file, the run fails and lists those files instead of pushing.
+#      Those updates need a human to look at them and merge that one by hand.
+#   2. reset_to_upstream does nothing unless confirm_reset is also ticked, and it
+#      prints the commits it would discard before it touches anything.
 
 on:
   schedule:
@@ -9,7 +16,11 @@ on:
   workflow_dispatch:
     inputs:
       reset_to_upstream:
-        description: "Throw away local commits on main (custom/ is kept) and hard-reset to upstream"
+        description: "Throw away local commits on main (custom/ is kept) and hard-reset to upstream. Also needs confirm_reset."
+        type: boolean
+        default: false
+      confirm_reset:
+        description: "Required with reset_to_upstream: I have read the list of commits this run will discard"
         type: boolean
         default: false
 
@@ -24,6 +35,17 @@ env:
   UPSTREAM_URL: https://github.com/theperlinproject/perlin.git
   UPSTREAM_BRANCH: main
   CUSTOM_DIR: custom
+  # Files this job must never update on its own, matched against changed paths with
+  # grep -Ei. A match stops the push and names the files for a human.
+  #   ^\.github/                    workflows and actions: they run in CI with a token
+  #   CMakeLists.txt, *.cmake,
+  #   CMakePresets.json, Makefile   the build itself
+  #   gradle/maven/npm/vcpkg/
+  #   conan/sln/vcxproj/props       other build systems, in case upstream switches
+  #   .gitattributes, .gitmodules   can change merge behaviour and pull in submodules
+  #   *.sh, *.bat, *.cmd, *.ps1     scripts that run in CI or during a build
+  #   tools/**/*.py                 codegen that CMake runs at configure/build time
+  SENSITIVE_PATHS: '^\.github/|(^|/)CMakeLists\.txt$|\.cmake$|(^|/)CMakePresets\.json$|(^|/)(Makefile|GNUmakefile)$|\.mk$|(^|/)meson\.build$|(^|/)build\.gradle(\.kts)?$|(^|/)settings\.gradle(\.kts)?$|(^|/)gradle\.properties$|(^|/)gradlew(\.bat)?$|(^|/)pom\.xml$|(^|/)package(-lock)?\.json$|(^|/)yarn\.lock$|(^|/)pnpm-lock\.yaml$|(^|/)vcpkg\.json$|(^|/)conanfile\.(txt|py)$|\.(sln|vcxproj|props|targets|csproj|pbxproj)$|(^|/)\.gitattributes$|(^|/)\.gitmodules$|\.(sh|bash|bat|cmd|ps1)$|^tools/.*\.py$'
 
 jobs:
   sync:
@@ -52,16 +74,39 @@ jobs:
           echo "local main:    $(git rev-parse HEAD)"
           echo "upstream main: $(git rev-parse "upstream/$UPSTREAM_BRANCH")"
 
-      - name: Sync
+      - name: Merge upstream into main (local only, nothing pushed)
+        id: merge
         env:
           RESET_TO_UPSTREAM: ${{ inputs.reset_to_upstream }}
+          CONFIRM_RESET: ${{ inputs.confirm_reset }}
         run: |
           set -euo pipefail
           UP="upstream/$UPSTREAM_BRANCH"
           CUSTOM="$CUSTOM_DIR"
           custom_before=$(git rev-parse -q --verify "HEAD:$CUSTOM" || echo none)
+          before=$(git rev-parse HEAD)
+          echo "before_sha=$before" >> "$GITHUB_OUTPUT"
+          echo "needs_push=false" >> "$GITHUB_OUTPUT"
+          echo "force=false" >> "$GITHUB_OUTPUT"
 
           if [ "${RESET_TO_UPSTREAM:-false}" = "true" ]; then
+            # Say what would be lost before anything happens, confirmed or not.
+            discard=$(git log --format='%h %ad %s' --date=short "$UP..HEAD" || true)
+            echo "Commits on main that are not in upstream (these would be discarded):"
+            echo "${discard:-(none: main is already contained in upstream)}"
+            if [ "${CONFIRM_RESET:-false}" != "true" ]; then
+              echo "::error::reset_to_upstream was requested without confirm_reset. Nothing was changed and nothing was pushed. Read the discarded-commit list in this step, then run the workflow again with both reset_to_upstream and confirm_reset ticked if you want them gone."
+              {
+                echo "### Reset refused: confirm_reset was not ticked"
+                echo
+                echo "Nothing was changed and nothing was pushed. A reset would discard these commits on main ($CUSTOM/ is kept):"
+                echo
+                echo '```'
+                echo "${discard:-(none: main is already contained in upstream)}"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
             echo "Hard reset to upstream, keeping $CUSTOM/."
             rm -rf /tmp/custom-keep
             if [ "$custom_before" != "none" ]; then cp -a "$CUSTOM" /tmp/custom-keep; fi
@@ -72,9 +117,8 @@ jobs:
               git add -A "$CUSTOM"
               git commit -m "sync: restore $CUSTOM/ after reset to upstream $(git rev-parse --short "$UP")"
             fi
-            git push origin HEAD:main
-            echo "### Reset to upstream $(git rev-parse --short "$UP")" >> "$GITHUB_STEP_SUMMARY"
-            echo "$CUSTOM/ was restored on top." >> "$GITHUB_STEP_SUMMARY"
+            echo "needs_push=true" >> "$GITHUB_OUTPUT"
+            echo "force=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -96,7 +140,7 @@ jobs:
               outside=$(echo "$conflicted" | grep -v "^$CUSTOM/" | grep -v '^$' || true)
               if [ -z "$conflicted" ] || [ -n "$outside" ]; then
                 git merge --abort || true
-                echo "::error::Upstream conflicts with local edits outside $CUSTOM/. Nothing was pushed. Move those edits into $CUSTOM/ (or a patch file there), then run this workflow again. If upstream rewrote its history, run it with reset_to_upstream=true."
+                echo "::error::Upstream conflicts with local edits outside $CUSTOM/. Nothing was pushed. Move those edits into $CUSTOM/ (or a patch file there), then run this workflow again. If upstream rewrote its history, run it with reset_to_upstream=true and confirm_reset=true."
                 {
                   echo "### Sync failed: conflict outside $CUSTOM/"
                   echo
@@ -120,8 +164,57 @@ jobs:
             exit 1
           fi
 
-          git push origin HEAD:main
+          echo "needs_push=true" >> "$GITHUB_OUTPUT"
+
+      - name: "Guard: block the push if CI or build files changed"
+        if: steps.merge.outputs.needs_push == 'true'
+        run: |
+          set -euo pipefail
+          before="${{ steps.merge.outputs.before_sha }}"
+          changed=$(git diff --name-only --no-renames "$before" HEAD)
+          if [ -z "$changed" ]; then
+            echo "The merge changes no files; nothing for the guard to check."
+            exit 0
+          fi
+          flagged=$(printf '%s\n' "$changed" | grep -Ei -- "$SENSITIVE_PATHS" || true)
+          if [ -z "$flagged" ]; then
+            echo "Merged tree changes no CI or build files. Safe to push."
+            exit 0
+          fi
+          total=$(printf '%s\n' "$changed" | wc -l | tr -d ' ')
+          hits=$(printf '%s\n' "$flagged" | wc -l | tr -d ' ')
+          list=$(printf '%s' "$flagged" | tr '\n' ' ' | sed 's/ *$//')
+          echo "::error::Upstream changes $hits CI/build file(s): $list. Nothing was pushed; review these and merge this one by hand."
+          {
+            echo "### Sync blocked: upstream changes CI or build files"
+            echo
+            echo "Nothing was pushed. $hits of the $total changed files would change how this repo builds or how its CI runs, so this run stopped for a human:"
+            echo
+            echo '```'
+            echo "$flagged"
+            echo '```'
+            echo
+            echo "To take this update, merge upstream by hand on a branch, review the files above, then push main yourself."
+            echo "The other files upstream changed here are ordinary source, resource and doc updates."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Push main
+        if: steps.merge.outputs.needs_push == 'true'
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.merge.outputs.force }}" = "true" ]; then
+            # A reset rewrites main, so this push has to overwrite it. The lease fails
+            # the push if main moved after this run checked it out, instead of
+            # silently dropping whatever landed in between.
+            git push --force-with-lease origin HEAD:main
+          else
+            git push origin HEAD:main
+          fi
           new=$(git rev-parse --short HEAD)
           echo "Pushed $new to main."
-          echo "### Synced to upstream $(git rev-parse --short "$UP")" >> "$GITHUB_STEP_SUMMARY"
-          echo "main is now $new, $CUSTOM/ untouched." >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Synced to upstream $(git rev-parse --short "upstream/$UPSTREAM_BRANCH")"
+            echo
+            echo "main is now $new. $CUSTOM_DIR/ untouched, no CI or build files changed."
+          } >> "$GITHUB_STEP_SUMMARY"
