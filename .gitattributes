@@ -1,0 +1,2 @@
+# Your own work lives in custom/ and must survive every upstream sync.
+custom/** merge=ours
