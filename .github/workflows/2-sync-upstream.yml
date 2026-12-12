@@ -1,0 +1,127 @@
+name: Sync with upstream
+
+# Pulls theperlinproject/perlin main into this repo's main, and never touches custom/.
+# Runs every 6 hours and on demand. Nothing is pushed when there is a real conflict.
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      reset_to_upstream:
+        description: "Throw away local commits on main (custom/ is kept) and hard-reset to upstream"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/theperlinproject/perlin.git
+  UPSTREAM_BRANCH: main
+  CUSTOM_DIR: custom
+
+jobs:
+  sync:
+    name: Merge upstream main into main
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up git
+        run: |
+          git config user.name "perlin-upstream-sync"
+          git config user.email "perlin-upstream-sync@users.noreply.github.com"
+          # Driver named in .gitattributes for custom/**: keep our side on any conflict.
+          git config merge.ours.driver true
+
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          echo "local main:    $(git rev-parse HEAD)"
+          echo "upstream main: $(git rev-parse "upstream/$UPSTREAM_BRANCH")"
+
+      - name: Sync
+        env:
+          RESET_TO_UPSTREAM: ${{ inputs.reset_to_upstream }}
+        run: |
+          set -euo pipefail
+          UP="upstream/$UPSTREAM_BRANCH"
+          CUSTOM="$CUSTOM_DIR"
+          custom_before=$(git rev-parse -q --verify "HEAD:$CUSTOM" || echo none)
+
+          if [ "${RESET_TO_UPSTREAM:-false}" = "true" ]; then
+            echo "Hard reset to upstream, keeping $CUSTOM/."
+            rm -rf /tmp/custom-keep
+            if [ "$custom_before" != "none" ]; then cp -a "$CUSTOM" /tmp/custom-keep; fi
+            git reset --hard "$UP"
+            if [ -d /tmp/custom-keep ]; then
+              rm -rf "$CUSTOM"
+              cp -a /tmp/custom-keep "$CUSTOM"
+              git add -A "$CUSTOM"
+              git commit -m "sync: restore $CUSTOM/ after reset to upstream $(git rev-parse --short "$UP")"
+            fi
+            git push origin HEAD:main
+            echo "### Reset to upstream $(git rev-parse --short "$UP")" >> "$GITHUB_STEP_SUMMARY"
+            echo "$CUSTOM/ was restored on top." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$UP" HEAD; then
+            echo "Already up to date with upstream."
+            echo "Already up to date with upstream ($(git rev-parse --short HEAD))." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor HEAD "$UP"; then
+            echo "Fast-forwarding main to upstream."
+            git merge --ff-only "$UP"
+          else
+            echo "Diverged: merging upstream into main."
+            if ! git merge --no-ff --no-edit "$UP"; then
+              conflicted=$(git diff --name-only --diff-filter=U || true)
+              echo "Conflicting files:"
+              echo "${conflicted:-<none reported>}"
+              outside=$(echo "$conflicted" | grep -v "^$CUSTOM/" | grep -v '^$' || true)
+              if [ -z "$conflicted" ] || [ -n "$outside" ]; then
+                git merge --abort || true
+                echo "::error::Upstream conflicts with local edits outside $CUSTOM/. Nothing was pushed. Move those edits into $CUSTOM/ (or a patch file there), then run this workflow again. If upstream rewrote its history, run it with reset_to_upstream=true."
+                {
+                  echo "### Sync failed: conflict outside $CUSTOM/"
+                  echo
+                  echo '```'
+                  echo "${outside:-no individual files listed; upstream history may have been rewritten}"
+                  echo '```'
+                  echo "Nothing was pushed."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 1
+              fi
+              echo "Conflicts were only inside $CUSTOM/; keeping our side."
+              echo "$conflicted" | xargs -r git checkout --ours --
+              echo "$conflicted" | xargs -r git add --
+              git commit --no-edit -m "sync: merge upstream $(git rev-parse --short "$UP")"
+            fi
+          fi
+
+          custom_after=$(git rev-parse -q --verify "HEAD:$CUSTOM" || echo none)
+          if [ "$custom_after" != "$custom_before" ]; then
+            echo "::error::$CUSTOM/ changed during the merge (before: $custom_before, after: $custom_after). Nothing was pushed; $CUSTOM/ must never be modified by an upstream sync."
+            exit 1
+          fi
+
+          git push origin HEAD:main
+          new=$(git rev-parse --short HEAD)
+          echo "Pushed $new to main."
+          echo "### Synced to upstream $(git rev-parse --short "$UP")" >> "$GITHUB_STEP_SUMMARY"
+          echo "main is now $new, $CUSTOM/ untouched." >> "$GITHUB_STEP_SUMMARY"
