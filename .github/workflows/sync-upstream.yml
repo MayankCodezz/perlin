@@ -5,8 +5,10 @@ name: Sync with upstream
 #
 # Two safety rails on top of the merge:
 #   1. Guard step: if the merged tree would change anything under .github/ or any
-#      build or CI file, the run fails and lists those files instead of pushing.
-#      Those updates need a human to look at them and merge that one by hand.
+#      build or CI file, the run pushes nothing and lists those files in the job
+#      summary instead. The job still succeeds: a paused merge is safe, because
+#      nothing is built until it is asked for, and it does not mail a failure
+#      every time upstream touches its own CI. That update needs a hand merge.
 #   2. reset_to_upstream does nothing unless confirm_reset is also ticked, and it
 #      prints the commits it would discard before it touches anything.
 
@@ -166,10 +168,12 @@ jobs:
 
           echo "needs_push=true" >> "$GITHUB_OUTPUT"
 
-      - name: "Guard: block the push if CI or build files changed"
+      - name: "Guard: hold back the push if CI or build files changed"
+        id: guard
         if: steps.merge.outputs.needs_push == 'true'
         run: |
           set -euo pipefail
+          echo "blocked=false" >> "$GITHUB_OUTPUT"
           before="${{ steps.merge.outputs.before_sha }}"
           changed=$(git diff --name-only --no-renames "$before" HEAD)
           if [ -z "$changed" ]; then
@@ -184,23 +188,23 @@ jobs:
           total=$(printf '%s\n' "$changed" | wc -l | tr -d ' ')
           hits=$(printf '%s\n' "$flagged" | wc -l | tr -d ' ')
           list=$(printf '%s' "$flagged" | tr '\n' ' ' | sed 's/ *$//')
-          echo "::error::Upstream changes $hits CI/build file(s): $list. Nothing was pushed; review these and merge this one by hand."
+          echo "blocked=true" >> "$GITHUB_OUTPUT"
+          echo "::warning::Upstream changes $hits CI/build file(s): $list. Nothing was pushed; this one needs a hand merge."
           {
-            echo "### Sync blocked: upstream changes CI or build files"
+            echo "### Sync paused: upstream changes CI or build files"
             echo
-            echo "Nothing was pushed. $hits of the $total changed files would change how this repo builds or how its CI runs, so this run stopped for a human:"
+            echo "Nothing was pushed and main was not updated. $hits of the $total changed files would change how this repo builds or how its CI runs, so this update needs a hand merge:"
             echo
             echo '```'
             echo "$flagged"
             echo '```'
             echo
-            echo "To take this update, merge upstream by hand on a branch, review the files above, then push main yourself."
-            echo "The other files upstream changed here are ordinary source, resource and doc updates."
+            echo "To take it: merge upstream by hand on a branch, review the files above, then push main yourself. Scheduled runs keep pausing on the same commit until then."
+            echo "The rest of what upstream changed here is ordinary source, resource and doc updates."
           } >> "$GITHUB_STEP_SUMMARY"
-          exit 1
 
       - name: Push main
-        if: steps.merge.outputs.needs_push == 'true'
+        if: steps.merge.outputs.needs_push == 'true' && steps.guard.outputs.blocked != 'true'
         run: |
           set -euo pipefail
           if [ "${{ steps.merge.outputs.force }}" = "true" ]; then
