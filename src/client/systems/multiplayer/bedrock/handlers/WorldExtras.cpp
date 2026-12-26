@@ -1,5 +1,6 @@
+#include "client/systems/multiplayer/bedrock/handlers/Handlers.hpp"
 #include "client/systems/camera/BuiltinCameraPresets.hpp"
-#include "client/systems/multiplayer/GameSession.hpp"
+#include "client/systems/multiplayer/bedrock/GameSession.hpp"
 #include "client/systems/multiplayer/CameraEasing.hpp"
 #include "client/systems/multiplayer/NbtJson.hpp"
 #include "util/Env.hpp"
@@ -22,26 +23,24 @@ namespace perlin {
         if (!type || !type->IsString() || !list || !list->IsArray())
             return;
         std::vector<PropertyDef> defs;
-        for (const json::Value& entry : list->array) {
+        for (const json::Value& entry : list->ArrayOrEmpty()) {
             PropertyDef d;
             if (const json::Value* n = entry.Find("name"))
                 d.name = n->StringOr("");
             if (const json::Value* t = entry.Find("type"))
                 d.type = static_cast<int>(t->NumberOr(0));
             if (const json::Value* v = entry.Find("enum"); v && v->IsArray())
-                for (const json::Value& item : v->array)
+                for (const json::Value& item : v->ArrayOrEmpty())
                     d.values.push_back(item.StringOr(""));
             defs.push_back(std::move(d));
         }
-        std::lock_guard<std::mutex> lk(propertyMutex);
-        propertySchemas[type->string] = std::move(defs);
+        propertySchemas[type->StringOrEmpty()] = std::move(defs);
     }
 
     void bedrock::Session::ApplyEntityProperties(uint64_t rid, const std::string& type,
                                                  const EntityProperties& props) {
         if (props.ints.empty() && props.floats.empty())
             return;
-        std::lock_guard<std::mutex> lk(propertyMutex);
         const auto schema = propertySchemas.find(type);
         if (schema == propertySchemas.end())
             return;
@@ -50,13 +49,13 @@ namespace perlin {
             if (i.index >= defs.size() || defs[i.index].name.empty())
                 continue;
             const PropertyDef& d = defs[i.index];
-            game.entities.SetProperty(rid, d.name, static_cast<float>(i.value));
+            game.Entities().SetProperty(rid, d.name, static_cast<float>(i.value));
             if (d.type == 3 && i.value >= 0 && static_cast<size_t>(i.value) < d.values.size())
-                game.entities.SetPropertyText(rid, d.name, d.values[static_cast<size_t>(i.value)]);
+                game.Entities().SetPropertyText(rid, d.name, d.values[static_cast<size_t>(i.value)]);
         }
         for (const EntityPropertiesFloatsEntry& f : props.floats)
             if (f.index < defs.size() && !defs[f.index].name.empty())
-                game.entities.SetProperty(rid, defs[f.index].name, f.value);
+                game.Entities().SetProperty(rid, defs[f.index].name, f.value);
     }
 
     namespace {
@@ -104,7 +103,7 @@ namespace perlin {
         });
 
         game.On<ChangeMobPropertyPacket>([&game](const ChangeMobPropertyPacket& p) {
-            auto& entities = game.entities;
+            auto& entities = game.Entities();
 
             entity::Entity e;
             if (p.property.empty() || !entities.FindUnique(p.entityUniqueId, e))
@@ -129,30 +128,37 @@ namespace perlin {
             if (!chunks.ChunkInputCurrent())
                 return;
             const int y = static_cast<int32_t>(p.position.y);
-            game.blockEntities.Set(p.position.x, y, p.position.z, json);
+            game.BlockEntities().Set(p.position.x, y, p.position.z, json);
             chunks.RecordChunkBlockEntityUpdate(p.position.x, y, p.position.z);
         });
 
         game.On<OpenSignPacket>([&game](const OpenSignPacket& p) {
-            game.QueueSignEditor(p.position.x, p.position.y, p.position.z, p.isFront);
+            game.ServerUi().OpenSignForm(game.BlockEntities(),
+                                         {p.position.x, p.position.y, p.position.z, p.isFront});
         });
 
         game.On<TickSyncPacket>([&game](const TickSyncPacket& p) {
             TickSyncPacket reply;
             reply.requestTime = p.requestTime;
-            reply.responseTime = static_cast<int64_t>(game.motionState.serverTick);
+            reply.responseTime = static_cast<int64_t>(game.Movement().serverTick);
             game.Send(reply);
         });
 
         game.On<ContainerSetDataPacket>([&game](const ContainerSetDataPacket& p) {
-            std::lock_guard<std::mutex> lk(game.worldExtraMutex);
-            game.serverUi.windowData[static_cast<int>(p.windowId)][p.property] = p.value;
+            game.ServerUi().windowData[static_cast<int>(p.windowId)][p.property] = p.value;
         });
 
         game.On<ClientboundMapItemDataPacket>([&game](const ClientboundMapItemDataPacket& p) {
-            std::lock_guard<std::mutex> lk(game.worldExtraMutex);
-            session::MapView& m = game.serverUi.maps[p.mapId];
+            session::MapView& m = game.ServerUi().maps[p.mapId];
             m.locked = p.locked;
+            if (p.decorations) {
+                m.markers.clear();
+                m.markers.reserve(p.decorations->size());
+                for (const auto& marker : *p.decorations)
+                    m.markers.push_back({static_cast<int8_t>(marker.x), static_cast<int8_t>(marker.y),
+                                         static_cast<uint8_t>(marker.type), marker.rotation,
+                                         static_cast<uint32_t>(marker.colorAbgr)});
+            }
             if (p.width && p.height && p.pixels) {
                 const int w = *p.width, h = *p.height;
                 const int ox = p.xOffset ? *p.xOffset : 0, oy = p.yOffset ? *p.yOffset : 0;
@@ -161,55 +167,35 @@ namespace perlin {
                         m.pixels.assign(128 * 128, 0);
                     for (int y = 0; y < h; y++) {
                         for (int x = 0; x < w; x++) {
-                            const int tx = ox + x, ty = oy + y;
+                            const int64_t tx = int64_t{ox} + x, ty = int64_t{oy} + y;
                             if (tx < 0 || ty < 0 || tx >= m.width || ty >= m.height)
                                 continue;
-                            m.pixels[static_cast<size_t>(ty) * m.width + tx] =
+                            const uint32_t abgr =
                                 static_cast<uint32_t>((*p.pixels)[static_cast<size_t>(y) * w + x]);
+                            m.pixels[static_cast<size_t>(ty) * m.width + tx] =
+                                (abgr & 0xFF00FF00u) | ((abgr >> 16) & 0xFFu) | ((abgr & 0xFFu) << 16);
                         }
                     }
                     m.revision++;
+                    game.ServerUi().mapRequests.erase(p.mapId);
                 }
             }
         });
 
-        game.On<NpcDialoguePacket>([&game](const NpcDialoguePacket& p) {
-            std::lock_guard<std::mutex> lk(game.worldExtraMutex);
-            session::NpcDialogueView v;
-            v.entityId = p.entityId;
-            v.dialogue = p.dialogue;
-            v.screenName = p.screenName;
-            v.npcName = p.npcName;
-            v.actionJson = p.actionJson;
-            v.open = static_cast<int>(p.actionType) == 0;
-            game.serverUi.npcDialogues.push_back(std::move(v));
-        });
-
-        game.On<UpdateTradePacket>([&game](const UpdateTradePacket& p) {
-            std::lock_guard<std::mutex> lk(game.worldExtraMutex);
-            session::TradeView t;
-            t.windowId = static_cast<int>(p.windowId);
-            t.title = p.displayName;
-            t.offers = p.offers.bytes;
-            t.villagerUid = static_cast<int64_t>(p.villagerUniqueId);
-            t.newUi = p.newTradingUi;
-            game.serverUi.pendingTrade = std::move(t);
-        });
-
         game.On<CameraShakePacket>([&game](const CameraShakePacket& p) {
             if (p.action == CameraShakePacketAction::Stop)
-                game.cameraEffects.StopShake();
+                game.Camera().StopShake();
             else if (p.action == CameraShakePacketAction::Add)
-                game.cameraEffects.Shake(p.intensity, p.duration, p.type);
+                game.Camera().Shake(p.intensity, p.duration, p.type);
         });
 
         game.On<PlayerFogPacket>([&game](const PlayerFogPacket& p) {
-            game.cameraEffects.SetFog(p.stack);
+            game.Camera().SetFog(p.stack);
         });
 
         game.On<ClientboundControlsSchemePacket>([&game](const ClientboundControlsSchemePacket& p) {
-            if (game.motionState.runtimeId != 0)
-                game.cameraEffects.SetControlScheme(static_cast<int>(p.scheme));
+            if (game.Movement().runtimeId != 0)
+                game.Camera().SetControlScheme(static_cast<int>(p.scheme));
         });
 
         game.On<CameraPresetsPacket>([&game](const CameraPresetsPacket& p) {
@@ -276,7 +262,7 @@ namespace perlin {
             if (PERLIN_ENV("PERLIN_TRACE_CAMERA"))
                 Log("camera", "received {} camera presets ({} built-in fallback entries)", p.presets.size(),
                     p.presets.empty() ? list.size() : 0);
-            game.cameraEffects.SetPresets(std::move(list));
+            game.Camera().SetPresets(std::move(list));
         });
 
         game.On<CameraSplinePacket>([&game](const CameraSplinePacket& p) {
@@ -284,7 +270,7 @@ namespace perlin {
             for (const auto& d : p.splines)
                 list.push_back(SplineFrom(d.name, d.totalTime, d.splineType.value_or("catmullrom"),
                                           d.controlPoints, d.progressKeyFrames, d.rotationKeyFrames));
-            game.cameraEffects.SetSplines(std::move(list));
+            game.Camera().SetSplines(std::move(list));
         });
 
         game.On<CameraInstructionPacket>([&game](const CameraInstructionPacket& p) {
@@ -293,7 +279,7 @@ namespace perlin {
                     static_cast<bool>(p.instructionSet), p.clear.value_or(false), static_cast<bool>(p.fade),
                     static_cast<bool>(p.fov), static_cast<bool>(p.target), static_cast<bool>(p.spline));
             if (p.clear && *p.clear)
-                game.cameraEffects.Clear();
+                game.Camera().Clear();
             if (p.fade) {
 
                 float in = 1.0f, wait = 0.5f, out = 1.0f;
@@ -303,24 +289,24 @@ namespace perlin {
                     out = p.fade->timeData->fadeOutDuration;
                 }
                 const Vec3F c = p.fade->colorRgb ? *p.fade->colorRgb : Vec3F{};
-                game.cameraEffects.Fade(in, wait, out, {c.x, c.y, c.z});
+                game.Camera().Fade(in, wait, out, {c.x, c.y, c.z});
             }
             if (p.fov)
-                game.cameraEffects.SetFov(p.fov->fieldOfView, p.fov->easeTime,
-                                          CameraEaseIndex(p.fov->easeType, net::context::Protocol()),
-                                          p.fov->clear);
+                game.Camera().SetFov(p.fov->fieldOfView, p.fov->easeTime,
+                                     CameraEaseIndex(p.fov->easeType, net::context::Protocol()),
+                                     p.fov->clear);
             if (p.target) {
                 std::optional<glm::vec3> off;
                 if (p.target->offset)
                     off = glm::vec3(p.target->offset->x, p.target->offset->y, p.target->offset->z);
-                game.cameraEffects.Target(p.target->entityUniqueId, off);
+                game.Camera().Target(p.target->entityUniqueId, off);
             }
             if (p.removeTarget && *p.removeTarget)
-                game.cameraEffects.RemoveTarget();
+                game.Camera().RemoveTarget();
             if (p.attachToEntity)
-                game.cameraEffects.Attach(*p.attachToEntity);
+                game.Camera().Attach(*p.attachToEntity);
             if (p.detachFromEntity && *p.detachFromEntity)
-                game.cameraEffects.Detach();
+                game.Camera().Detach();
             if (p.instructionSet) {
                 const auto& s = *p.instructionSet;
                 CameraSet set;
@@ -342,10 +328,10 @@ namespace perlin {
                     set.easeType = static_cast<int>(s.easeData->type);
                     set.easeDuration = s.easeData->duration;
                 }
-                if (PERLIN_ENV("PERLIN_TRACE_CAMERA") && !game.cameraEffects.PresetAt(set.presetIndex))
+                if (PERLIN_ENV("PERLIN_TRACE_CAMERA") && !game.Camera().PresetAt(set.presetIndex))
                     Log("camera", "ignored set instruction: unregistered runtime preset index {}",
                         set.presetIndex);
-                game.cameraEffects.Set(set);
+                game.Camera().Set(set);
             }
             if (p.spline) {
                 const auto& d = *p.spline;
@@ -353,10 +339,10 @@ namespace perlin {
                     // Named playback uses the complete registered definition, including its
                     // duration. A missing definition leaves the active camera unchanged.
                     if (auto registered =
-                            game.cameraEffects.FindSpline(d.splineIdentifier.value_or(std::string())))
-                        StartPacketSpline(game.cameraEffects, std::move(*registered));
+                            game.Camera().FindSpline(d.splineIdentifier.value_or(std::string())))
+                        StartPacketSpline(game.Camera(), std::move(*registered));
                 } else {
-                    StartPacketSpline(game.cameraEffects,
+                    StartPacketSpline(game.Camera(),
                                       SplineFrom(d.splineIdentifier.value_or(std::string()), d.totalTime,
                                                  d.splineType.value_or("catmullrom"), d.curve,
                                                  d.progressKeyFrames, d.rotationOptions));

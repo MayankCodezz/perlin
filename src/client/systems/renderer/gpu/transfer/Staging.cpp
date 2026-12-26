@@ -1,15 +1,15 @@
 #include "client/systems/renderer/gpu/transfer/UploadRegions.hpp"
-#include "client/systems/renderer/gpu/UiTexturePolicy.hpp"
+#include "client/systems/renderer/gpu/passes/UiTexturePolicy.hpp"
 #include "render/UiPrimitives.hpp"
-#include "client/systems/renderer/gpu/GpuCore.hpp"
+#include "client/systems/renderer/gpu/device/GpuCore.hpp"
 #include "util/GraphicsDebugger.hpp"
 #include "util/FrameIdSet.hpp"
-#include "client/systems/renderer/gpu/SubmissionPlanning.hpp"
-#include "client/systems/renderer/gpu/StagingCopyRuns.hpp"
+#include "client/systems/renderer/gpu/device/SubmissionPlanning.hpp"
+#include "client/systems/renderer/gpu/transfer/StagingCopyRuns.hpp"
 #include <filesystem>
 
 #include "util/Log.hpp"
-#include "client/systems/renderer/gpu/SafeMode.hpp"
+#include "client/systems/renderer/gpu/device/SafeMode.hpp"
 #include <algorithm>
 #include <unordered_set>
 #include <cstdio>
@@ -20,10 +20,6 @@
 namespace perlin::gpu {
     using namespace conduit;
     namespace upload {
-        uint64_t AlignUp(uint64_t v, uint64_t a) {
-            return a ? (v + a - 1) / a * a : v;
-        }
-
         // The transfer path owns these resources only at the frame-start boundary.
         // Exclude writable GPU resources and resources with unknown ownership.
         bool TransferReadState(state s) {
@@ -56,6 +52,10 @@ namespace perlin::gpu {
 
     }
     using namespace upload;
+    static constexpr uint64_t TextureBit(texture_handle texture) {
+        return uint64_t{1} << (texture.value * 2654435761u >> 26);
+    }
+
     bind_group_handle Gpu::TextureGroup(const TextureSet& set) {
         if (const auto recent = recentTextureGroups.Find(set))
             return recent;
@@ -63,8 +63,9 @@ namespace perlin::gpu {
             recentTextureGroups.Remember(set, group);
             return group;
         };
+        RetireForgottenGroups();
         if (const auto it = textureGroups.find(set); it != textureGroups.end())
-            return remember(it->second);
+            return remember(it->second.group);
         auto& entries = textureEntryScratch;
         entries.clear();
         entries.reserve(library.texture_slots().size() * 2);
@@ -106,7 +107,10 @@ namespace perlin::gpu {
         gd.name = "textures";
         const bind_group_handle group = device->create_bind_group(gd);
         if (group) {
-            textureGroups.emplace(set, group);
+            uint64_t textures = 0;
+            for (const texture_handle& t : set.texture)
+                textures |= TextureBit(t);
+            textureGroups.emplace(set, CachedTextureGroup{group, textures});
             remember(group);
         }
         return group;
@@ -181,25 +185,40 @@ namespace perlin::gpu {
         recentTextureGroups.ForgetIf([&](const TextureSet& set) {
             return std::ranges::find(set.texture, texture) != set.texture.end();
         });
+        forgottenTextures.push_back(texture.value);
+        textureStates.erase(texture.value);
+    }
+
+    void Gpu::RetireForgottenGroups() {
+        if (forgottenTextures.empty())
+            return;
+        std::ranges::sort(forgottenTextures);
+        uint64_t forgotten = 0;
+        for (const uint32_t id : forgottenTextures)
+            forgotten |= TextureBit({id});
         for (auto it = textureGroups.begin(); it != textureGroups.end();) {
-            bool uses = false;
-            for (const texture_handle& t : it->first.texture)
-                uses |= t == texture;
+            const bool uses = (it->second.textures & forgotten) &&
+                              std::ranges::any_of(it->first.texture, [&](texture_handle t) {
+                                  return (TextureBit(t) & forgotten) &&
+                                         std::ranges::binary_search(forgottenTextures, t.value);
+                              });
             if (uses) {
-                retiredGroups.push_back(it->second);
+                retiredGroups.push_back(it->second.group);
                 it = textureGroups.erase(it);
             } else {
                 ++it;
             }
         }
-        textureStates.erase(texture.value);
+        forgottenTextures.clear();
     }
 
     texture_handle Gpu::CreateSampled(texture_desc desc) {
         desc.usage = desc.usage | texture_usage::sampled | texture_usage::copy_dst | texture_usage::copy_src;
         const texture_handle h = device->create_texture(desc);
-        if (h)
+        if (h) {
             textureStates[h.value] = state::undefined;
+            driverWork.AddTexture();
+        }
         return h;
     }
 
@@ -228,6 +247,7 @@ namespace perlin::gpu {
     void* Gpu::StageBuffer(buffer_handle buffer, state resting, uint64_t byteOffset, uint64_t bytes) {
         if (!bytes || !buffer)
             return nullptr;
+        driverWork.AddUpload(bytes);
         // Keep fresh copy-queue uploads in ordinary CPU memory. Reading mapped
         // write-combined graphics upload memory back on the CPU can be very slow.
         bool mayTransferLive = false;
@@ -292,6 +312,7 @@ namespace perlin::gpu {
             return;
         const uint32_t pitch = static_cast<uint32_t>(pitch64);
         const uint32_t blockRows = (height - 1) / fi.block_height + 1;
+        driverWork.AddUpload(uint64_t{pitch} * blockRows);
         const uint32_t stripRows = std::max<uint32_t>(1, static_cast<uint32_t>((16ull << 20) / pitch));
         const uint64_t alignment = std::lcm<uint64_t>(
             std::max<uint64_t>(16, Caps().limits.copy_offset_alignment), fi.bytes_per_block);
@@ -511,7 +532,7 @@ namespace perlin::gpu {
             if (slot.used)
                 return;
             buffer_desc bd;
-            bd.size = std::min(limit, std::max<uint64_t>(2ull << 20, AlignUp(needed, 1ull << 20)));
+            bd.size = TransferCapacity(needed, slot.size, limit);
             bd.usage = buffer_usage::copy_src;
             bd.memory = memory_class::upload;
             bd.name = "exclusive copy queue staging";

@@ -1,4 +1,5 @@
 #pragma once
+#include "network/java/JavaLegacyBlocks.hpp"
 #include "network/java/JavaProtocol.hpp"
 #include <array>
 #include <cmath>
@@ -60,7 +61,8 @@ namespace perlin::java {
         uint8_t action = 0, value = 0;
         uint32_t block = 0;
         bool ChestLid() const {
-            return action == 1 && (block == 54 || block == 130 || block == 146);
+            return action == 1 &&
+                   (block == 54 || block == 130 || block == 146 || ShulkerBox(static_cast<int>(block)));
         }
     };
     inline bool ReadBlockAction(Reader& in, BlockAction& out) {
@@ -86,6 +88,25 @@ namespace perlin::java {
         out.global = in.U8() != 0;
         return in.ok && in.Remaining() == 0;
     }
+
+    struct VibrationTarget {
+        std::array<double, 3> position{};
+        std::optional<uint32_t> entity;
+        float offset = 0;
+        int ticks = 0;
+    };
+
+    enum class ParticleSprite : uint8_t {
+        Default,
+        SculkCharge,
+        SculkPop,
+        SculkSoul,
+        Shriek,
+        SonicBoom,
+        Sweep,
+        Vibration,
+    };
+
     struct ParticleBurst {
         uint32_t id = 0;
         bool longDistance = false;
@@ -93,6 +114,13 @@ namespace perlin::java {
         float speed = 0;
         uint32_t count = 0;
         std::array<uint32_t, 2> extra{};
+        std::optional<std::array<float, 3>> tint;
+        std::optional<std::array<float, 3>> endTint;
+        std::optional<VibrationTarget> vibration;
+        ParticleSprite sprite = ParticleSprite::Default;
+        float roll = 0;
+        int delay = 0;
+        float scale = 1;
         size_t ExtraCount() const {
             return id == 36 ? 2 : (id == 37 || id == 38 || id == 46 ? 1 : 0);
         }

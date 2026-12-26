@@ -1,5 +1,5 @@
 #pragma once
-#include "client/systems/model/HudState.hpp"
+#include "client/systems/hud/HudState.hpp"
 #include "util/JsonValue.hpp"
 #include "client/ui/JsonUi.hpp"
 #include "client/ui/SceneEmit.hpp"
@@ -7,6 +7,8 @@
 
 #include <atomic>
 #include <functional>
+#include <future>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -124,6 +126,8 @@ namespace perlin::ui {
 
         UiLibrary library;
         std::unordered_map<std::string, std::unique_ptr<Node>> trees;
+        // The previous evaluation of the screen on display; must not outlive `trees` or `anim`.
+        EvaluationCache evalCache;
         std::unordered_set<std::string> failed;
         std::unordered_set<std::string> overriddenNs;
         SceneEmitter emitter;
@@ -131,6 +135,8 @@ namespace perlin::ui {
         AnimHost anim;
         std::unordered_map<std::string, json::Value> animCache;
         std::thread worker;
+        std::future<bool> changeProbe;
+        std::chrono::steady_clock::time_point lastProbe{};
         std::atomic<int> state{0};
         std::atomic<uint64_t> generation{0};
         std::string key;

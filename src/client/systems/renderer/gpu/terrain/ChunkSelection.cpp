@@ -1,22 +1,28 @@
+#include "client/systems/renderer/gpu/terrain/ChunkMeshStore.hpp"
+
+#include "client/systems/renderer/gpu/terrain/TerrainDistanceSort.hpp"
+#include "client/systems/renderer/gpu/terrain/TerrainFaceSplit.hpp"
+#include "client/systems/renderer/gpu/terrain/TerrainIndexPattern.hpp"
+#include "client/systems/renderer/gpu/terrain/TerrainVertexPacking.hpp"
 #include "world/level/chunk/ViewDistance.hpp"
-#include "client/systems/renderer/gpu/ChunkMeshStore.hpp"
-#include "util/Env.hpp"
-#include "client/systems/renderer/gpu/TerrainVertexPacking.hpp"
-#include "client/systems/renderer/gpu/TerrainGather.hpp"
-#include "client/systems/renderer/gpu/TerrainIndexPattern.hpp"
-#include "client/systems/renderer/gpu/ArenaEvacuation.hpp"
-#include "client/systems/renderer/gpu/ArenaMaintenancePolicy.hpp"
-#include "client/systems/gfx/QuadIndices.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
-#include <cstdlib>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 
 namespace perlin::gpu {
+    namespace {
+        // CullRecord flags consumed by chunk_cull.slang, distinct from terrain_cull.slang.
+        constexpr uint32_t kHiddenByCave = 1u;
+        constexpr uint32_t kLodColumn = 2u;
+
+        bool HiddenByCave(const ChunkMeshStore::Chunk& chunk, int sectionY) {
+            const int bit = sectionY - chunk.visMin;
+            return bit >= 0 && bit < 32 && !(chunk.secVis & (1u << bit));
+        }
+    }
+
     uint64_t ChunkMeshStore::VertexBytes() const {
         uint64_t total = 0;
         for (const Page& p : pages)
@@ -35,7 +41,7 @@ namespace perlin::gpu {
     }
 
     uint64_t ChunkMeshStore::IndexBytes() const {
-        return static_cast<uint64_t>(patternQuads) * 6 * sizeof(uint32_t) +
+        return (pattern.Buffer() ? pattern.Bytes() : 0) +
                (localPattern.Buffer() ? uint64_t{kLocalIndexCount} * sizeof(uint16_t) : 0);
     }
 
@@ -45,8 +51,7 @@ namespace perlin::gpu {
         const auto it = chunks.find(Key(sx, sz));
         if (it == chunks.end() || it->second.secVis == ~0u)
             return true;
-        const int bit = sy - it->second.visMin;
-        return bit < 0 || bit >= 32 || (it->second.secVis & (1u << bit)) != 0;
+        return !HiddenByCave(it->second, sy);
     }
 
     void ChunkMeshStore::ClearSelections() {
@@ -77,6 +82,7 @@ namespace perlin::gpu {
         }
         selection.valid = false;
         selection.reused = false;
+        selection.distantOrder.Invalidate();
         selection.meshEpoch = meshEpoch;
         selection.caveEpoch = caveEpoch;
         selection.frustum = frustum;
@@ -100,32 +106,22 @@ namespace perlin::gpu {
         }
         const int cullCx = static_cast<int>(std::floor(camX / 16.0f)),
                   cullCz = static_cast<int>(std::floor(camZ / 16.0f));
-        const auto consider = [&](const Chunk& g) {
-            if (g.page < 0 || g.sections.empty())
-                return;
-            if (cullRadius > 0) {
-                if (!InJavaViewDistance(cullCx, cullCz, g.cx, g.cz, cullRadius))
-                    return;
-            }
-            const float x0 = g.cx * 16.0f, z0 = g.cz * 16.0f;
+        for (const Candidate& c : translucentOnly ? blended : candidates) {
+            if (cullRadius > 0 && !InJavaViewDistance(cullCx, cullCz, c.cx, c.cz, cullRadius))
+                continue;
+            const float x0 = c.cx * 16.0f, z0 = c.cz * 16.0f;
             const uint8_t mask =
-                FrustumPlaneMask(frustum.planes, x0, g.minY, z0, x0 + 16.0f, g.maxY, z0 + 16.0f);
+                FrustumPlaneMask(frustum.planes, x0, c.minY, z0, x0 + 16.0f, c.maxY, z0 + 16.0f);
             if (mask == kFrustumOutside)
-                return;
+                continue;
+            const Chunk& g = *c.chunk;
+            if (g.page < 0 || g.sections.empty())
+                continue;
             const float dx = x0 + 8.0f - camX, dz = z0 + 8.0f - camZ;
-            visible.push_back({dx * dx + dz * dz, &g, mask && g.size != 16 ? kAllFrustumPlanes : mask});
-        };
-        if (translucentOnly) {
-            for (const Chunk* chunk : blended)
-                consider(*chunk);
-        } else {
-            for (const auto& entry : chunks)
-                consider(entry.second);
+            visible.push_back({&g, dx * dx + dz * dz, mask && g.size != 16 ? kAllFrustumPlanes : mask});
         }
 
-        std::ranges::sort(visible, [](const Visible& x, const Visible& y) {
-            return x.distance < y.distance;
-        });
+        SortTerrainDistances(visible);
         const size_t realCount = visible.size();
         for (const auto& [gkey, group] : lodGroups) {
             const auto groupResult =
@@ -144,7 +140,7 @@ namespace perlin::gpu {
                         continue;
                 }
                 const float dx = x0 + s * 0.5f - camX, dz = z0 + s * 0.5f - camZ;
-                visible.push_back({dx * dx + dz * dz, g, mask});
+                visible.push_back({g, dx * dx + dz * dz, mask});
             }
         }
         std::sort(visible.begin() + static_cast<std::ptrdiff_t>(realCount), visible.end(),
@@ -155,32 +151,42 @@ namespace perlin::gpu {
                   });
         for (Visible& item : visible) {
             const Chunk& g = *item.chunk;
+            const bool checkCaves = caveCulling && g.secVis != ~0u;
+            if (!item.planeMask && !checkCaves) {
+                item.whole = true;
+                continue;
+            }
             const float x0 = g.cx * static_cast<float>(g.size), z0 = g.cz * static_cast<float>(g.size);
             const float extent = static_cast<float>(g.size);
             item.secBegin = static_cast<uint32_t>(visibleSections.size());
             for (const Section& sec : g.sections) {
-                if (caveCulling && g.secVis != ~0u) {
-                    const int bit = sec.sy - g.visMin;
-                    if (bit >= 0 && bit < 32 && !(g.secVis & (1u << bit)))
-                        continue;
-                }
+                if (checkCaves && HiddenByCave(g, sec.sy))
+                    continue;
                 if (!FrustumSectionVisible(frustum.planes, item.planeMask, x0, g.minY, g.maxY, z0, sec.minY,
                                            sec.maxY, x0 + extent, z0 + extent))
                     continue;
                 visibleSections.push_back(&sec);
             }
             item.secEnd = static_cast<uint32_t>(visibleSections.size());
+            if (item.secEnd - item.secBegin == g.sections.size()) {
+                item.whole = true;
+                visibleSections.resize(item.secBegin);
+            }
         }
+        // Retain the established sort order for translucent ties. Drop columns with
+        // no surviving sections before page ordering and the per-layer walks.
+        std::erase_if(visible, [](const Visible& item) {
+            return !item.whole && item.secBegin == item.secEnd;
+        });
         selection.valid = true;
     }
 
     void ChunkMeshStore::BuildCullRecords(RenderLayer layer, std::vector<CullRecord>& records,
-                                          std::vector<CullBucket>& buckets, bool caveCulling,
-                                          bool append) const {
+                                          std::vector<CullBucket>& buckets, bool caveCulling, bool append,
+                                          std::span<const CullColumn<Chunk>> ordered) const {
         if (!append)
             records.clear();
         buckets.clear();
-        const size_t base = records.size();
         const size_t slot = static_cast<size_t>(layer);
         const auto add = [&](const Chunk& g, bool lod) {
             if (g.page < 0 || !g.layerCount[slot])
@@ -201,34 +207,34 @@ namespace perlin::gpu {
                 r.count = sec.count[slot];
                 r.chunkX = g.cx;
                 r.chunkZ = g.cz;
-                if (caveCulling && !lod && g.secVis != ~0u) {
-                    const int bit = sec.sy - g.visMin;
-                    if (bit >= 0 && bit < 32 && !(g.secVis & (1u << bit)))
-                        r.flags |= 1u;
-                }
+                if (caveCulling && !lod && g.secVis != ~0u && HiddenByCave(g, sec.sy))
+                    r.flags |= kHiddenByCave;
                 if (lod)
-                    r.flags |= 2u;
-                // The final shader record's reserved word can hold the page
-                // during sorting, then be cleared before upload. No second
-                // array of full records or layer-to-global copy is required.
-                r.pad = static_cast<uint32_t>(g.page);
+                    r.flags |= kLodColumn;
                 records.push_back(r);
             }
         };
-        for (const auto& entry : chunks)
-            add(entry.second, false);
-        for (const auto& entry : lods)
-            add(entry.second, true);
-        std::sort(records.begin() + static_cast<std::ptrdiff_t>(base), records.end(),
-                  [](const CullRecord& a, const CullRecord& b) {
-                      return a.pad != b.pad ? a.pad < b.pad : a.first < b.first;
-                  });
-        for (size_t i = base; i < records.size(); ++i) {
-            CullRecord& r = records[i];
-            if (buckets.empty() || buckets.back().page != r.pad)
-                buckets.push_back({r.pad, static_cast<uint32_t>(i), 0});
-            buckets.back().count++;
-            r.pad = 0;
+        static thread_local std::vector<CullColumn<Chunk>> scratch;
+        if (ordered.empty()) {
+            OrderCullColumns(chunks, lods, scratch);
+            ordered = scratch;
+        }
+        for (const auto& column : ordered) {
+            const auto& g = *column.chunk;
+            if (!g.layerCount[slot])
+                continue;
+            const size_t first = records.size();
+            add(g, column.lod);
+            if (records.size() == first)
+                continue;
+            if (!g.contiguous[slot])
+                std::sort(records.begin() + static_cast<std::ptrdiff_t>(first), records.end(),
+                          [](const CullRecord& a, const CullRecord& b) {
+                              return a.first < b.first;
+                          });
+            if (buckets.empty() || buckets.back().page != column.page)
+                buckets.push_back({column.page, static_cast<uint32_t>(first), 0});
+            buckets.back().count += static_cast<uint32_t>(records.size() - first);
         }
     }
 
@@ -273,7 +279,7 @@ namespace perlin::gpu {
         return cache.runs;
     }
 
-    void ChunkMeshStore::BuildRuns(const SelectionCache& selection, RenderLayer layer, bool farToNear,
+    void ChunkMeshStore::BuildRuns(SelectionCache& selection, RenderLayer layer, bool farToNear,
                                    std::vector<Run>& out, const float* faceCamera) const {
         out.clear();
         const auto& visible = selection.visible;
@@ -290,46 +296,49 @@ namespace perlin::gpu {
             const Chunk& g = *item.chunk;
             if (!g.layerCount[slot])
                 return;
-            for (uint32_t i = item.secBegin; i < item.secEnd; i++) {
-                const Section& sec = *visibleSections[i];
+            if (item.whole && (!faceCamera || split < 0) && g.contiguous[slot]) {
+                push(static_cast<uint32_t>(g.page), g.iOff[slot], g.layerCount[slot]);
+                return;
+            }
+            constexpr float margin = 0.5f;
+            const float s = static_cast<float>(g.size);
+            const float x0 = static_cast<float>(g.cx) * s, z0 = static_cast<float>(g.cz) * s;
+            uint32_t columnMask = 1u << 3;
+            if (faceCamera && split >= 0) {
+                columnMask |= (faceCamera[0] > x0 - margin ? 1u << 0 : 0u);
+                columnMask |= (faceCamera[2] > z0 - margin ? 1u << 2 : 0u);
+                columnMask |= (faceCamera[2] < z0 + s + margin ? 1u << 4 : 0u);
+                columnMask |= (faceCamera[0] < x0 + s + margin ? 1u << 6 : 0u);
+            }
+            const auto emitSection = [&](const Section& sec) {
                 if (!sec.count[slot])
-                    continue;
+                    return;
                 const uint32_t first = g.iOff[slot] + sec.start[slot];
-                if (faceCamera && split >= 0 && sec.split) {
+                if (faceCamera && HasCompleteFaceSplit(sec, layer)) {
                     const auto& faces = sec.faces[static_cast<size_t>(split)];
-                    uint32_t sum = 0;
-                    for (uint32_t n : faces)
-                        sum += n;
-                    if (sum == sec.count[slot]) {
-                        // Face groups: 0 +x, 1 +y, 2 +z, 3 any, 4 -z, 5 -y, 6 -x, by the side the camera must be on.
-                        constexpr float m = 0.5f;
-                        const float s = static_cast<float>(g.size);
-                        const float x0 = static_cast<float>(g.cx) * s, z0 = static_cast<float>(g.cz) * s;
-                        const float* c = faceCamera;
-                        uint32_t mask = 1u << 3;
-                        if (c[0] > x0 - m)
-                            mask |= 1u << 0;
-                        if (c[1] > sec.minY - m)
-                            mask |= 1u << 1;
-                        if (c[2] > z0 - m)
-                            mask |= 1u << 2;
-                        if (c[2] < z0 + s + m)
-                            mask |= 1u << 4;
-                        if (c[1] < sec.maxY + m)
-                            mask |= 1u << 5;
-                        if (c[0] < x0 + s + m)
-                            mask |= 1u << 6;
-                        uint32_t offset = first;
-                        for (int k = 0; k < kFaceGroups; k++) {
-                            const uint32_t n = faces[static_cast<size_t>(k)];
-                            if (n && (mask & (1u << k)))
-                                push(static_cast<uint32_t>(g.page), offset, n);
-                            offset += n;
-                        }
-                        continue;
+                    // Face groups: 0 +x, 1 +y, 2 +z, 3 any, 4 -z, 5 -y, 6 -x, by the side the camera must be on.
+                    uint32_t mask = columnMask;
+                    if (faceCamera[1] > sec.minY - margin)
+                        mask |= 1u << 1;
+                    if (faceCamera[1] < sec.maxY + margin)
+                        mask |= 1u << 5;
+                    uint32_t offset = first;
+                    for (int k = 0; k < kFaceGroups; k++) {
+                        const uint32_t n = faces[static_cast<size_t>(k)];
+                        if (n && (mask & (1u << k)))
+                            push(static_cast<uint32_t>(g.page), offset, n);
+                        offset += n;
                     }
+                    return;
                 }
                 push(static_cast<uint32_t>(g.page), first, sec.count[slot]);
+            };
+            if (item.whole) {
+                for (const auto& section : g.sections)
+                    emitSection(section);
+            } else {
+                for (uint32_t i = item.secBegin; i < item.secEnd; ++i)
+                    emitSection(*visibleSections[i]);
             }
         };
         if (farToNear) {
@@ -342,6 +351,22 @@ namespace perlin::gpu {
         for (; i < visible.size() && visible[i].distance <= kNearSq; i++)
             emit(visible[i]);
         const size_t nearRuns = out.size();
+        const auto distant = std::span<const Visible>(visible).subspan(i);
+        if (distant.empty())
+            return;
+        // For opaque layers, section ranges are already increasing within
+        // each allocation. Share the sorted distant-column order across layers.
+        if (distant.size() > 1) {
+            auto& order = selection.distantOrder;
+            order.Build(distant);
+            const int page = nearRuns ? static_cast<int>(out.back().page) : -1;
+            const uint64_t tail = nearRuns ? uint64_t{out.back().first} + out.back().count : 0;
+            if (order.CanStream(distant, page, tail)) {
+                for (size_t n : order.Indices())
+                    emit(distant[n]);
+                return;
+            }
+        }
         for (; i < visible.size(); i++)
             emit(visible[i]);
         if (out.size() - nearRuns < 2)
@@ -361,70 +386,71 @@ namespace perlin::gpu {
         out.resize(w);
     }
 
-    void ChunkMeshStore::UpdateCave(float camX, float camY, float camZ, double now) {
-        const int ccx = static_cast<int>(std::floor(camX / 16.0f)),
-                  ccz = static_cast<int>(std::floor(camZ / 16.0f));
-        const int csy = static_cast<int>(std::floor(camY / 16.0f));
-        const bool camMoved = caveCam[0] != ccx || caveCam[1] != csy || caveCam[2] != ccz;
-        if (!camMoved) {
+    void ChunkMeshStore::UpdateCave(float camX, float camY, float camZ, double frameSeconds) {
+        const int cameraChunkX = static_cast<int>(std::floor(camX / 16.0f)),
+                  cameraChunkZ = static_cast<int>(std::floor(camZ / 16.0f));
+        const int cameraSectionY = static_cast<int>(std::floor(camY / 16.0f));
+        const bool changedSection =
+            caveCam[0] != cameraChunkX || caveCam[1] != cameraSectionY || caveCam[2] != cameraChunkZ;
+        if (!changedSection) {
             if (caveGeneration == generation)
                 return;
-            if (now - caveLastRun < 0.15)
+            constexpr double refreshIntervalSeconds = 0.15;
+            if (frameSeconds - caveLastRun < refreshIntervalSeconds)
                 return;
         }
-        caveLastRun = now;
+        caveLastRun = frameSeconds;
         caveEpoch++;
 
-        int minX = INT_MAX, maxX = INT_MIN, minZ = INT_MAX, maxZ = INT_MIN, minS = INT_MAX, maxS = INT_MIN;
+        int minX = INT_MAX, maxX = INT_MIN, minZ = INT_MAX, maxZ = INT_MIN, minSection = INT_MAX,
+            maxSection = INT_MIN;
         bool allData = true;
         for (auto& entry : chunks) {
-            Chunk& g = entry.second;
-            g.secVis = ~0u;
-            if (g.conn.empty()) {
+            Chunk& chunk = entry.second;
+            chunk.secVis = ~0u;
+            if (!chunk.conn.count) {
                 allData = false;
                 continue;
             }
-            minX = std::min(minX, g.cx);
-            maxX = std::max(maxX, g.cx);
-            minZ = std::min(minZ, g.cz);
-            maxZ = std::max(maxZ, g.cz);
-            minS = std::min(minS, g.visMin);
-            maxS = std::max(maxS, g.visMin + static_cast<int>(g.conn.size()) - 1);
+            minX = std::min(minX, chunk.cx);
+            maxX = std::max(maxX, chunk.cx);
+            minZ = std::min(minZ, chunk.cz);
+            maxZ = std::max(maxZ, chunk.cz);
+            minSection = std::min(minSection, chunk.visMin);
+            maxSection = std::max(maxSection, chunk.visMin + static_cast<int>(chunk.conn.count) - 1);
         }
         caveGeneration = generation;
-        caveCam[0] = ccx;
-        caveCam[1] = csy;
-        caveCam[2] = ccz;
-        if (!allData || minX > maxX || minS > maxS)
+        caveCam[0] = cameraChunkX;
+        caveCam[1] = cameraSectionY;
+        caveCam[2] = cameraChunkZ;
+        if (!allData || minX > maxX || minSection > maxSection)
             return;
-        minS = std::min(minS, csy);
-        maxS = std::max(maxS, csy);
-        if (ccx < minX || ccx > maxX || ccz < minZ || ccz > maxZ)
+        minSection = std::min(minSection, cameraSectionY);
+        maxSection = std::max(maxSection, cameraSectionY);
+        if (cameraChunkX < minX || cameraChunkX > maxX || cameraChunkZ < minZ || cameraChunkZ > maxZ)
             return;
-        const int W = maxX - minX + 1, D = maxZ - minZ + 1, H = maxS - minS + 1;
-        if (H > 32)
+        const int width = maxX - minX + 1, depth = maxZ - minZ + 1, height = maxSection - minSection + 1;
+        if (height > 32)
             return;
 
-        caveGrid.assign(static_cast<size_t>(W) * D, nullptr);
+        caveGrid.assign(static_cast<size_t>(width) * depth, nullptr);
         for (const auto& entry : chunks)
-            caveGrid[static_cast<size_t>(entry.second.cz - minZ) * W + (entry.second.cx - minX)] =
+            caveGrid[static_cast<size_t>(entry.second.cz - minZ) * width + (entry.second.cx - minX)] =
                 &entry.second;
 
-        const auto reached = caveTraversal.Walk(W, D, H, ccx - minX, ccz - minZ, csy - minS,
-                                                [&](size_t column, int section) -> uint16_t {
-                                                    const Chunk* g = caveGrid[column];
-                                                    if (!g)
-                                                        return 0x7fffu;
-                                                    const int i = section + minS - g->visMin;
-                                                    if (i < 0 || i >= static_cast<int>(g->conn.size()))
-                                                        return 0x7fffu;
-                                                    return g->conn[static_cast<size_t>(i)];
-                                                });
+        const auto reached = caveTraversal.Walk(
+            width, depth, height, cameraChunkX - minX, cameraChunkZ - minZ, cameraSectionY - minSection,
+            [&](size_t column) {
+                const Chunk* chunk = caveGrid[column];
+                return chunk ? CaveColumnView{&chunk->conn, static_cast<unsigned>(chunk->visMin - minSection)}
+                             : CaveColumnView{};
+            });
         for (auto& entry : chunks) {
-            Chunk& g = entry.second;
-            const uint32_t col = reached[static_cast<size_t>(g.cz - minZ) * W + (g.cx - minX)];
-            const int shift = g.visMin - minS;
-            g.secVis = shift >= 0 ? (col >> shift) : (col << -shift);
+            Chunk& chunk = entry.second;
+            const uint32_t columnMask =
+                reached[static_cast<size_t>(chunk.cz - minZ) * width + (chunk.cx - minX)];
+            const int shift = chunk.visMin - minSection;
+            chunk.secVis = shift >= 0 ? (columnMask >> shift) : (columnMask << -shift);
         }
     }
 }

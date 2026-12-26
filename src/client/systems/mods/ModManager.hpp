@@ -30,6 +30,7 @@ namespace perlin::mods {
         std::vector<std::string> hooks;
         std::vector<std::string> permissions;
         uint64_t size = 0;
+        uint32_t lastEventId = 0;
         double lastEventMs = 0;
         uint64_t observedEvents = 0;
         double averageEventMs = 0, peakEventMs = 0;
@@ -201,6 +202,14 @@ namespace perlin::mods {
 
     private:
         struct Plugin;
+        struct FrameSnapshot;
+        bool FinishAsync(Plugin& mod, bool wait);
+        bool FinishEvent(Plugin& mod, std::unique_lock<std::mutex>& lock);
+        void DispatchFrame(const std::vector<Plugin*>& plugins, const abi::Writer& payload, double budgetMs);
+        std::shared_ptr<const FrameSnapshot> CaptureFrame();
+        std::atomic<uint64_t> eventCpuNs{0};
+        int64_t frameDebtNs = 0;
+        size_t frameCursor = 0;
         mutable std::mutex mutex;
         ImageLoader imageLoader;
         AtomicSubscriptions wanted{Subscriptions{}};
@@ -209,8 +218,11 @@ namespace perlin::mods {
         void RefreshWanted();
         void Scan();
         void Load(Plugin& mod);
+        void FinishLoad(Plugin& mod, std::chrono::milliseconds patience);
+        static bool AwaitGame(Plugin& mod);
         void Unload(Plugin& mod);
         void ReadMeta(Plugin& mod);
+        std::string FindIcon(const Plugin& mod) const;
         void ApplyApproval(Plugin& mod);
         std::map<std::string, uint32_t> approved;
         bool Call(Plugin& mod, abi::Event event, const abi::Writer& payload, double budgetMs,
@@ -218,7 +230,8 @@ namespace perlin::mods {
         int32_t HostCall(Plugin& mod, uint32_t op, const uint8_t* in, uint32_t inLen, uint8_t* out,
                          uint32_t outCap);
         void ClearRegistrations(Plugin& mod);
-        void Revoke(Plugin& mod, const char* why);
+        void Revoke(Plugin& mod, const std::string& why);
+        void RevokeStalled(Plugin& mod);
         void Retire(Plugin& mod);
         std::string KeysFile(const Plugin& mod) const;
         void RegisterCore();
@@ -232,7 +245,8 @@ namespace perlin::mods {
         Plugin* Find(const std::string& name) const;
         static void Worker(ModManager* self, Plugin* mod);
         void WorkerLoad(Plugin& mod);
-        void WorkerEvent(Plugin& mod);
+        void RunEvent(Plugin& mod);
+        void CallMod(Plugin& mod);
         void WorkerFree(Plugin& mod);
         void Spawn(Plugin& mod);
         std::string SettingsFile(const Plugin& mod) const;

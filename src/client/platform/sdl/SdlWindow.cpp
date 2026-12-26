@@ -1,15 +1,15 @@
 #include "util/AndroidPerformance.hpp"
 #include "util/BuildTitle.hpp"
 #include <algorithm>
-#include "client/platform/sdl/AppPlatform_SDL.hpp"
+#include "client/platform/sdl/SdlAppPlatform.hpp"
 #include "client/platform/sdl/DesktopEntry.hpp"
 #include "client/platform/sdl/CursorCapturePolicy.hpp"
 #ifdef PERLIN_UWP
 #include "client/platform/sdl/UwpInputPolicy.hpp"
 #endif
-#include "client/systems/renderer/gpu/RenderContext_rhi.hpp"
-#include "client/systems/renderer/gpu/GpuCore.hpp"
-#include "client/systems/renderer/gpu/SafeMode.hpp"
+#include "client/systems/renderer/gpu/context/RenderContextRhi.hpp"
+#include "client/systems/renderer/gpu/device/GpuCore.hpp"
+#include "client/systems/renderer/gpu/device/SafeMode.hpp"
 #include "client/systems/input/Input.hpp"
 #include "client/systems/bindings/Keys.hpp"
 #include "client/systems/bindings/KeyMapping.hpp"
@@ -65,7 +65,7 @@
 void AppPlatform_SDL::SetFullscreen(bool fullscreen, perlin::display::FullscreenMode mode) {
 #if defined(PERLIN_UWP)
     (void)mode;
-    uwpFullscreenRequest.store(fullscreen ? 1 : 0, std::memory_order_release);
+    uwpFullscreenRequest.store(fullscreen ? 1 : 0);
     if (SDL_IsMainThread())
         SyncUwpFullscreen();
 #elif defined(PERLIN_MOBILE) || defined(__EMSCRIPTEN__)
@@ -82,11 +82,11 @@ void AppPlatform_SDL::SetFullscreen(bool fullscreen, perlin::display::Fullscreen
 
 bool AppPlatform_SDL::IsFullscreen() const {
 #ifdef PERLIN_UWP
-    return uwpFullscreen.load(std::memory_order_acquire);
+    return uwpFullscreen.load();
 #elif defined(PERLIN_MOBILE) || defined(__EMSCRIPTEN__)
     return false;
 #else
-    return desktopFullscreen.load(std::memory_order_acquire);
+    return desktopFullscreen.load();
 #endif
 }
 
@@ -113,8 +113,7 @@ namespace {
 void AppPlatform_SDL::SyncDesktopFullscreen() {
     if (!window || args.hidden || args.headless || !SDL_IsMainThread())
         return;
-    desktopFullscreen.store((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0,
-                            std::memory_order_release);
+    desktopFullscreen.store((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0);
     const SDL_DisplayID display = SDL_GetDisplayForWindow(window);
     const char* driver = SDL_GetCurrentVideoDriver();
     const bool canSelectMode = driver && perlin::display::CanSelectNativeMode(driver);
@@ -185,11 +184,27 @@ void AppPlatform_SDL::SyncDesktopFullscreen() {
     }
     // SDL may apply the requested mode asynchronously. Normal resize events update
     // framebuffer dimensions and let the renderer rebuild the swapchain safely.
-    desktopFullscreen.store((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0,
-                            std::memory_order_release);
+    desktopFullscreen.store((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0);
     SyncWindowMetrics(true);
 }
 #endif
+
+void AppPlatform_SDL::SyncDisplayRefresh() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - refreshChecked < std::chrono::seconds(2))
+        return;
+    refreshChecked = now;
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+    const SDL_DisplayMode* mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
+    double hz = mode ? static_cast<double>(mode->refresh_rate) : 0.0;
+#ifdef PERLIN_UWP
+    if (mode && hz <= 0 && mode->refresh_rate_denominator > 0)
+        hz = static_cast<double>(mode->refresh_rate_numerator) / mode->refresh_rate_denominator;
+    if (hz <= 0)
+        return;
+#endif
+    refreshHz.store(hz, std::memory_order_relaxed);
+}
 
 void AppPlatform_SDL::SetCursorCaptured(bool captured) {
     if (args.hidden) {
@@ -202,11 +217,11 @@ void AppPlatform_SDL::SetCursorCaptured(bool captured) {
     // Screens and mods request capture on the render thread. CoreWindow and
     // SDL video calls must run on the window-owning thread, without blocking
     // rendering or reporting success before native capture is applied.
-    uwpCaptureRequested.store(captured, std::memory_order_release);
+    uwpCaptureRequested.store(captured);
     if (SDL_IsMainThread())
         SyncUwpCursor();
 #else
-    cursorRequested.store(captured, std::memory_order_release);
+    cursorRequested.store(captured);
     if (SDL_IsMainThread())
         ApplyNativeCursorRequest();
 #endif
@@ -217,18 +232,62 @@ void AppPlatform_SDL::ApplyNativeCursorRequest() {
     if (!window || !game || args.hidden || !SDL_IsMainThread())
         return;
     auto& input = game->GetInput();
-    const bool want = perlin::platform::WantsNativeCapture(
-        cursorRequested.load(std::memory_order_acquire), WindowFocused(), WindowMinimized(), input.TextMode(),
-        touchMode, input.FreeCursor(), input.FocusPausePending());
-    if (want != SDL_GetWindowRelativeMouseMode(window))
-        SDL_SetWindowRelativeMouseMode(window, want);
+    const bool focused = WindowFocused(), minimized = WindowMinimized();
+    const bool want =
+        perlin::platform::WantsNativeCapture(cursorRequested.load(), focused, minimized, input.TextMode(),
+                                             touchMode, input.FreeCursor(), input.FocusPausePending());
+    nativeCaptureWanted = want;
+    if (want != SDL_GetWindowRelativeMouseMode(window) && !(want && relativeUnavailable)) {
+        std::optional<perlin::platform::CursorPosition> position;
+        if (perlin::platform::kDesktop && want && SDL_GetMouseFocus() == window) {
+            position.emplace();
+            SDL_GetMouseState(&position->x, &position->y);
+        }
+        const bool changed = SDL_SetWindowRelativeMouseMode(window, want);
+#if defined(__ANDROID__)
+        if (!changed && want) {
+            // Some phones (USB OTG mice) refuse pointer capture: without this fallback the mouse
+            // wheel and buttons worked but the camera never turned.
+            relativeUnavailable = true;
+            perlin::Log("input", "relative mouse mode unavailable ({}); using pointer motion for look",
+                        SDL_GetError());
+        }
+#endif
+        if (changed && perlin::platform::kDesktop) {
+            if (want) {
+                cursorReturn = position;
+            } else {
+                // SDL's stored pointer follows relative motion and is used when relative mode ends.
+                // Restore the position from before capture once SDL has released the mouse.
+                int width = 0, height = 0;
+                SDL_GetWindowSize(window, &width, &height);
+                if (const auto restore = perlin::platform::TakeCursorReturnPosition(
+                        cursorReturn, focused && !minimized && !touchMode, width, height)) {
+                    SDL_WarpMouseInWindow(window, restore->x, restore->y);
+                    SyncPointer(restore->x, restore->y, input);
+                }
+            }
+        }
+    }
     SyncNativeCursorCapture();
 }
 
 void AppPlatform_SDL::SyncNativeCursorCapture() {
     if (!window || args.hidden)
         return;
-    const bool nativeCaptured = SDL_GetWindowRelativeMouseMode(window);
+    const bool nativeCaptured =
+        SDL_GetWindowRelativeMouseMode(window) || (relativeUnavailable && nativeCaptureWanted);
+#if defined(__ANDROID__)
+    if (relativeUnavailable) {
+        if (nativeCaptured)
+            SDL_HideCursor();
+        else {
+            SDL_ShowCursor();
+            // A capture refusal only applies to this gameplay session.
+            relativeUnavailable = false;
+        }
+    }
+#endif
     if (cursorCaptured != nativeCaptured) {
         cursorCaptured = nativeCaptured;
         if (game) {
@@ -242,21 +301,6 @@ void AppPlatform_SDL::SyncNativeCursorCapture() {
 #endif
 
 #ifdef PERLIN_UWP
-void AppPlatform_SDL::SyncUwpRefresh() {
-    const auto now = std::chrono::steady_clock::now();
-    if (!window || !SDL_IsMainThread() || now - uwpRefreshChecked < std::chrono::seconds(2))
-        return;
-    uwpRefreshChecked = now;
-    const auto display = SDL_GetDisplayForWindow(window);
-    if (const SDL_DisplayMode* mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr) {
-        double hz = mode->refresh_rate;
-        if (hz <= 0 && mode->refresh_rate_denominator > 0)
-            hz = static_cast<double>(mode->refresh_rate_numerator) / mode->refresh_rate_denominator;
-        if (hz > 0)
-            uwpRefreshHz = hz;
-    }
-}
-
 void AppPlatform_SDL::SyncUwpWindowState() {
     if (!window || !SDL_IsMainThread())
         return;
@@ -269,7 +313,7 @@ void AppPlatform_SDL::SyncUwpWindowState() {
 void AppPlatform_SDL::SyncUwpFullscreen() {
     if (!window || args.hidden || !SDL_IsMainThread() || !WindowFocused() || WindowMinimized())
         return;
-    const int request = uwpFullscreenRequest.exchange(-1, std::memory_order_acq_rel);
+    const int request = uwpFullscreenRequest.exchange(-1);
     if (request < 0 || (request != 0) == uwpFullscreen.load())
         return;
     if (!SDL_SetWindowFullscreen(window, request != 0))
@@ -284,7 +328,7 @@ void AppPlatform_SDL::SyncUwpCursor() {
     auto& input = game->GetInput();
     const bool active = WindowFocused() && !WindowMinimized();
     const bool want = perlin::uwp::WantsRelative(
-        uwpCaptureRequested.load(std::memory_order_acquire), active,
+        uwpCaptureRequested.load(), active,
         input.TextMode() || input.FreeCursor() || input.FocusPausePending(), touchMode);
     if (want != uwpPreviousWant) {
         uwpPreviousWant = want;

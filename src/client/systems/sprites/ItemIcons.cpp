@@ -1,13 +1,14 @@
 #include "client/systems/sprites/UiImagePath.hpp"
-#include "client/systems/model/DialFrames.hpp"
+#include "client/systems/hud/DialFrames.hpp"
 #include "client/systems/sprites/UiAssets.hpp"
+#include "client/systems/resources/PlayerHeadTextures.hpp"
 #include "client/systems/sprites/ItemDisplay.hpp"
 #include "client/systems/sprites/SpecialItemModels.hpp"
 #include "client/systems/attachable/Geometry.hpp"
 #include "client/systems/resources/ServerPacks.hpp"
 #include "client/systems/resources/ServerBlocks.hpp"
 #include "client/systems/resources/ItemVisualDefinition.hpp"
-#include "world/level/block/BlockPalette.hpp"
+#include "world/level/block/Blocks.hpp"
 #include "client/systems/i18n/Lang.hpp"
 #include "client/systems/text/McFont.hpp"
 #include "util/Paths.hpp"
@@ -15,7 +16,9 @@
 #include "util/ResourcePaths.hpp"
 
 #include "client/systems/blocks/BlockLibrary.hpp"
+#include "client/systems/blocks/ScaffoldingModel.hpp"
 #include "client/systems/resources/TexturePack.hpp"
+#include "client/systems/resources/TextureStems.hpp"
 #include "util/JsonValue.hpp"
 
 #include <algorithm>
@@ -49,36 +52,33 @@ namespace perlin::ui {
         stemIndexBuilt = true;
         stemIndex.clear();
         namespace fs = std::filesystem;
-        const auto dirs = ServerPacks::Instance().Directories();
+        const auto dirs = serverPacks.Directories();
         for (auto layer = dirs.rbegin(); layer != dirs.rend(); ++layer) {
             const auto& dir = *layer;
-            std::error_code ec;
-            const fs::path base = fs::path(dir) / "textures";
-            for (fs::recursive_directory_iterator it(base, fs::directory_options::skip_permission_denied, ec),
-                 end;
-                 !ec && it != end; it.increment(ec)) {
-                if (!it->is_regular_file(ec))
-                    continue;
-                const std::string name = it->path().filename().string();
-                constexpr std::string_view kSet = ".texture_set.json";
-                std::string stem;
-                size_t extSize = 0;
-                if (name.size() > kSet.size() &&
-                    name.compare(name.size() - kSet.size(), kSet.size(), kSet) == 0) {
-                    stem = name.substr(0, name.size() - kSet.size());
-                    extSize = kSet.size();
-                } else {
-                    const std::string ext = it->path().extension().string();
-                    if (ext != ".png" && ext != ".tga")
+            const size_t inside = texture_stems::InsideStart(dir);
+            // Scan textures/items before textures/ so flat item icons win over block UV sheets
+            // sharing the same stem (e.g. candles).
+            const fs::path roots[2] = {fs::path(dir) / "textures" / "items", fs::path(dir) / "textures"};
+            for (const fs::path& base : roots) {
+                std::error_code ec;
+                for (fs::recursive_directory_iterator
+                         it(base, fs::directory_options::skip_permission_denied, ec),
+                     end;
+                     !ec && it != end; it.increment(ec)) {
+                    if (!it->is_regular_file(ec))
                         continue;
-                    stem = it->path().stem().string();
-                    extSize = ext.size();
+                    const std::string path = it->path().generic_string();
+                    const std::string_view name = std::string_view(path).substr(path.rfind('/') + 1);
+                    const size_t ending = texture_stems::EndingLength(name);
+                    if (!ending)
+                        continue;
+                    std::string rel = it->is_symlink(ec) ? fs::relative(it->path(), dir, ec).generic_string()
+                                                         : path.substr(inside);
+                    if (ec || rel.size() < ending)
+                        continue;
+                    rel.resize(rel.size() - ending);
+                    stemIndex.emplace(name.substr(0, name.size() - ending), std::move(rel));
                 }
-                std::string rel = fs::relative(it->path(), dir, ec).generic_string();
-                if (ec || rel.size() < extSize)
-                    continue;
-                rel.resize(rel.size() - extSize);
-                stemIndex.emplace(std::move(stem), std::move(rel));
             }
         }
     }
@@ -123,9 +123,20 @@ namespace perlin::ui {
         }
     }
 
-    bool UiAssets::BlocksReady() {
+    bool UiAssets::BlocksReady(std::string_view itemKey) {
+        if (itemvisual::FromServer(itemKey) && serverBlocks.Pending())
+            return false;
         std::lock_guard lock(mutex);
         return blocks && blocks->Ready();
+    }
+
+    const BlockAppearance* UiAssets::CubeItem(const std::string& id) const {
+        CustomItemDef item;
+        if (!itemvisual::FromServer(id) || !blocks || !blocks->Ready() ||
+            (serverBlocks.Item(id, item) && !item.icon.empty()))
+            return nullptr;
+        const auto* block = blocks->LookByName(id);
+        return block && block->carriedFaces[0] ? block : nullptr;
     }
 
     namespace {
@@ -156,7 +167,7 @@ namespace perlin::ui {
 
     const ItemSprite* UiAssets::Item(const std::string& key) {
         std::lock_guard lock(mutex);
-        if (itemTableLoaded && itemTableGeneration != ServerPacks::Instance().Generation()) {
+        if (itemTableLoaded && itemTableGeneration != serverPacks.Generation()) {
             items.clear();
             itemTextures.clear();
             itemTableLoaded = false;
@@ -165,8 +176,8 @@ namespace perlin::ui {
         auto it = items.find(key);
         if (it != items.end()) {
 
-            if (it->second.generic && blocks && blocks->Ready() && unbuiltIcons.contains(key) &&
-                blocks->LookByName(key.substr(0, key.find_first_of(";@"))) != nullptr) {
+            if (blocks && blocks->Ready() && unbuiltIcons.contains(key) &&
+                blocks->LookByName(itemvisual::BlockAppearanceKey(key)) != nullptr) {
                 unbuiltIcons.erase(key);
                 items.erase(it);
                 it = items.end();
@@ -208,8 +219,8 @@ namespace perlin::ui {
         }
 
         CustomItemDef custom;
-        const bool customItem = ServerBlocks::Instance().Item(id, custom);
-        const bool customId = id.contains(':') && !id.starts_with("minecraft:");
+        const bool customItem = serverBlocks.Item(id, custom);
+        const bool customId = itemvisual::FromServer(id);
         bool flat = false;
         if (customId) {
             for (const auto& icon : itemvisual::IconCandidates(id, custom.icon)) {
@@ -234,7 +245,8 @@ namespace perlin::ui {
                 flat = true;
             }
         }
-        if (!flat) {
+        // The file named after a cube block is one of its faces, not an item icon.
+        if (!flat && !CubeItem(id)) {
             std::vector<std::string> stems;
             if (customId)
                 stems = itemvisual::IconCandidates(id, custom.icon);
@@ -271,7 +283,7 @@ namespace perlin::ui {
             }
         }
         if (!flat && blocks && blocks->Ready()) {
-            const BlockAppearance* a = id.contains(':') ? blocks->LookByName(id) : nullptr;
+            const BlockAppearance* a = blocks->LookByName(itemvisual::BlockAppearanceKey(id));
             if (!a && !blockIcon.empty())
                 a = blocks->LookByName(blockIcon);
             if (!a)
@@ -379,9 +391,12 @@ namespace perlin::ui {
                 Log("items", "no texture found for {}{}, using a generic icon", id,
                     (customItem ? " (icon '" + custom.icon + "')" : std::string()));
             MakeGenericIcon(id, sprite);
-            if ((id.contains(':') && !id.starts_with("minecraft:")) || !blocks || !blocks->Ready())
+            if (itemvisual::RetryGenericIcon(id, blocks && blocks->Ready()))
                 unbuiltIcons.insert(key);
         }
+        // An icon found before the server's block was built is looked up again afterwards.
+        if (customId && !(blocks && blocks->LookByName(itemvisual::BlockAppearanceKey(id))))
+            unbuiltIcons.insert(key);
         auto inserted = items.emplace(key, std::move(sprite)).first;
         return &inserted->second;
     }
@@ -392,6 +407,7 @@ namespace perlin::ui {
         itemTextures.clear();
         sidecars.clear();
         sizeCache.clear();
+        preparedImages.clear();
         stemIndex.clear();
         stemIndexBuilt = false;
         itemTableLoaded = false;
@@ -460,20 +476,23 @@ namespace perlin::ui {
                 }
             t.pixels = std::move(shifted);
         }
+
+        // What Bedrock draws for a block item in place of Java's model. Empty without a shape of its own.
+        std::vector<ModelQuad> BedrockItemQuads(std::string_view name, const BlockAppearance& look) {
+            if (str::StripAnyNamespace(name) == "scaffolding")
+                return scaffolding::ItemModel(look);
+            return BlockGeometry::CarriedCube(look.carriedFaces);
+        }
     }
 
-    bool UiAssets::ItemMesh(const std::string& name, std::vector<attachable::Quad>& out, Texture& atlas) {
+    bool UiAssets::ItemMesh(const HudItem& item, bool bedrock, std::vector<attachable::Quad>& out,
+                            Texture& atlas) {
         out.clear();
         if (!blocks || !blocks->Ready())
             return false;
         const BlockModels& models = blocks->Models();
-        // The inventory models are keyed by Java item id (Bedrock's snow is Java's snow_block, ...).
-        const std::string javaName = itemdisplay::JavaItemName(str::StripAnyNamespace(name));
-        const ModelEntry* entry = models.FindItem(javaName);
-        if (!entry)
-            return false;
-        // Tinted faces (leaves, grass) take Java's item colour, baked into their own atlas slot.
-        const uint32_t tintRgb = JavaItemTint(javaName);
+        std::vector<ModelQuad> customQuads;
+        uint32_t tintRgb = 0;
 
         // The atlas includes only the textures actually used by this item,
         // instead of allocating a full terrain atlas for every held model.
@@ -481,10 +500,8 @@ namespace perlin::ui {
         std::vector<int> usedSlots;
         std::unordered_map<int, size_t> tileSlots;
         std::vector<std::pair<const ModelQuad*, int>> faces;
-        for (const auto& group : entry->groups) {
-            if (group.empty())
-                continue;
-            for (const ModelQuad& q : models.Variant(group.front().variant)) {
+        const auto collect = [&](const auto& quads) {
+            for (const ModelQuad& q : quads) {
                 const bool tinted = q.tint >= 0 && !q.tile;
                 // No known item colour: keep the tinted sprite path rather than draw grey foliage.
                 if (tinted && !tintRgb)
@@ -501,6 +518,30 @@ namespace perlin::ui {
                 }
                 faces.emplace_back(&q, key);
             }
+            return true;
+        };
+        if (item.name.contains(':') && !item.name.starts_with("minecraft:")) {
+            customQuads = blocks->Geometry().ItemQuads(item.name, item.blockRuntimeId);
+            if (const auto* cube = customQuads.empty() ? CubeItem(item.name) : nullptr)
+                customQuads = BlockGeometry::CarriedCube(cube->carriedFaces);
+            if (!collect(customQuads))
+                return false;
+        } else if (bedrock) {
+            const auto* appearance = blocks->LookByName(itemvisual::BlockAppearanceKey(item.name));
+            if (!appearance)
+                return false;
+            customQuads = BedrockItemQuads(item.name, *appearance);
+            if (customQuads.empty() || !collect(customQuads))
+                return false;
+        } else {
+            const std::string javaName = itemdisplay::JavaItemName(str::StripAnyNamespace(item.name));
+            const ModelEntry* entry = models.FindItem(javaName);
+            if (!entry)
+                return false;
+            tintRgb = JavaItemTint(javaName);
+            for (const auto& group : entry->groups)
+                if (!group.empty() && !collect(models.Variant(group.front().variant)))
+                    return false;
         }
         if (faces.empty() || usedSlots.empty())
             return false;
@@ -552,7 +593,20 @@ namespace perlin::ui {
             int texW = 0, texH = 0;
             glm::vec3 tint{1.0f};
             bool shade = true;
+            bool blend = false; // shows what is behind it, but not its own back
         };
+
+        constexpr uint8_t kOpaque = 250;
+
+        void Blend(uint8_t* dst, const glm::vec3& color, uint8_t alpha) {
+            const float a = static_cast<float>(alpha) / 255.0f;
+            const float below = static_cast<float>(dst[3]) / 255.0f * (1.0f - a);
+            const float total = a + below;
+            for (int i = 0; i < 3; i++)
+                dst[i] = static_cast<uint8_t>(
+                    std::min(255.0f, (color[i] * a + static_cast<float>(dst[i]) * below) / total));
+            dst[3] = static_cast<uint8_t>(std::lround(total * 255.0f));
+        }
 
         // Draws an item the way GuiRenderer does: a 16x16 slot is `size` pixels, the model is placed with
         // translate(8, 8) * scale(16, -16, 16) * ItemTransform.apply(gui) and depth tested. "side" lit
@@ -578,10 +632,10 @@ namespace perlin::ui {
             const glm::vec3 l1 = frontLight ? glm::vec3(-0.215012f, 0.971825f, 0.096568f)
                                             : glm::vec3(-0.103571f, 0.976607f, 0.188446f);
             bool any = false;
-            for (const IconQuad& q : quads) {
+            const auto draw = [&](const IconQuad& q, bool clear) {
                 if (!q.texture || q.texW <= 0 || q.texH <= 0 ||
                     q.texture->size() < static_cast<size_t>(q.texW) * q.texH * 4)
-                    continue;
+                    return;
                 float sx[4], sy[4], sz[4];
                 for (int i = 0; i < 4; i++) {
                     const glm::vec4 v = pose * glm::vec4(q.p[i], 1.0f);
@@ -594,8 +648,8 @@ namespace perlin::ui {
                     n = glm::cross(q.p[1] - q.p[0], q.p[3] - q.p[0]);
                 n = normalMatrix * n;
                 const float nl = glm::length(n);
-                if (nl < 1e-6f)
-                    continue;
+                if (nl < 1e-6f || (q.blend && n.z < 0.0f))
+                    return;
                 n /= nl;
                 if (n.z < 0.0f)
                     n = -n;
@@ -625,6 +679,9 @@ namespace perlin::ui {
                             const float w0 = 1.0f - w1 - w2;
                             if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f)
                                 continue;
+                            // The two halves of a face may not both blend the line between them.
+                            if (clear && &t != tris && w2 <= 1e-4f)
+                                continue;
                             const float z = w0 * sz[t[0]] + w1 * sz[t[1]] + w2 * sz[t[2]];
                             const size_t at = static_cast<size_t>(y) * big + x;
                             if (z < depth[at])
@@ -636,18 +693,31 @@ namespace perlin::ui {
                             const int ty =
                                 std::clamp(static_cast<int>(v * static_cast<float>(q.texH)), 0, q.texH - 1);
                             const uint8_t* src = &tex[(static_cast<size_t>(ty) * q.texW + tx) * 4];
-                            if (src[3] < 8)
+                            if (src[3] < 8 || (q.blend && clear != (src[3] < kOpaque)))
                                 continue;
-                            depth[at] = z;
                             uint8_t* dst = &color[at * 4];
+                            any = true;
+                            if (clear) {
+                                Blend(dst, glm::vec3(src[0], src[1], src[2]) * lit, src[3]);
+                                continue;
+                            }
+                            depth[at] = z;
                             dst[0] = static_cast<uint8_t>(std::min(255.0f, src[0] * lit.r));
                             dst[1] = static_cast<uint8_t>(std::min(255.0f, src[1] * lit.g));
                             dst[2] = static_cast<uint8_t>(std::min(255.0f, src[2] * lit.b));
                             dst[3] = src[3];
-                            any = true;
                         }
                 }
+            };
+            std::vector<std::pair<float, const IconQuad*>> clear;
+            for (const IconQuad& q : quads) {
+                draw(q, false);
+                if (q.blend)
+                    clear.emplace_back((pose * glm::vec4((q.p[0] + q.p[2]) * 0.5f, 1.0f)).z, &q);
             }
+            std::ranges::stable_sort(clear, {}, &std::pair<float, const IconQuad*>::first);
+            for (const auto& [distance, quad] : clear)
+                draw(*quad, true);
             if (!any)
                 return false;
             out.width = out.height = full;
@@ -697,7 +767,7 @@ namespace perlin::ui {
         }
     }
 
-    bool UiAssets::BakeSpecialIcon(const std::string& name, Texture& out) {
+    bool UiAssets::BakeSpecialIcon(const std::string& name, Texture& out, const std::string& headTexture) {
         const itemdisplay::Entry& display = itemdisplay::LookupJava(name, itemdisplay::Context::Gui);
         if (!display.found || display.kind != itemdisplay::Entry::Kind::Special)
             return false;
@@ -707,7 +777,9 @@ namespace perlin::ui {
         std::vector<Texture> textures(parts.size());
         std::vector<IconQuad> quads;
         for (size_t i = 0; i < parts.size(); i++) {
-            if (!ModelTexture(parts[i].texture, textures[i]))
+            const bool customHead =
+                name == "player_head" && !headTexture.empty() && playerheads::Get(headTexture, textures[i]);
+            if (!customHead && !ModelTexture(parts[i].texture, textures[i]))
                 continue;
             for (const attachable::Quad& q : parts[i].quads) {
                 IconQuad iq;
@@ -728,7 +800,7 @@ namespace perlin::ui {
     }
 
     bool UiAssets::ItemIcon(const std::string& key, Texture& out) {
-        const ItemSprite* s = Item(key);
+        const auto headTexture = playerheads::FromItemKey(key);
         // The Java item model decides how the icon is drawn, whatever block state ("#runtime id") the
         // stack carries: a special renderer (shield, chest, bed, ...), the item's own inventory mesh
         // (a fence icon has rails, stairs face the Java way, a shelf shows its front), or a flat sprite
@@ -736,16 +808,28 @@ namespace perlin::ui {
         const size_t idEnd = key.find_first_of(";@!#");
         const bool vanilla =
             key.find(':') == std::string::npos || key.starts_with("minecraft:") || key.find(':') > idEnd;
-        if (vanilla && key.find("!d") == std::string::npos) {
-            const std::string base = IconBaseName(key);
-            const itemdisplay::Entry& display = itemdisplay::LookupJava(base, itemdisplay::Context::Gui);
+        const bool modelled = vanilla && key.find("!d") == std::string::npos;
+        if (!vanilla && BakeServerBlockIcon(key, out))
+            return true;
+        const std::string base = modelled ? IconBaseName(key) : std::string();
+        const itemdisplay::Entry& display = itemdisplay::LookupJava(base, itemdisplay::Context::Gui);
+        if (modelled) {
             if (display.found && display.kind == itemdisplay::Entry::Kind::Special &&
-                BakeSpecialIcon(base, out))
+                BakeSpecialIcon(base, out, headTexture) &&
+                (base != "shield" || special::VisibleIcon(out.pixels)))
                 return true;
             const bool blockModel = !display.found || display.kind == itemdisplay::Entry::Kind::Block;
             if (blockModel && blocks && blocks->Ready() && blocks->Models().FindItem(base) &&
                 BakeModelIcon(base, 0, 64, out, true))
                 return true;
+        }
+        // This opens many files, so an icon with a model does without it.
+        const ItemSprite* s = Item(key.substr(0, key.find("!head=")));
+        if (modelled) {
+            if (base == "shield" && (!s || s->generic || !special::VisibleIcon(s->rgba))) {
+                special::ShieldIcon(out);
+                return true;
+            }
             if (display.found && display.kind == itemdisplay::Entry::Kind::Flat && (!s || s->fromBlock)) {
                 // Java draws it as a flat item, but no item texture was found under the Bedrock id:
                 // try the Java texture's name and the Java id.
@@ -821,8 +905,15 @@ namespace perlin::ui {
         const ModelEntry* entry = inventory ? bm.FindItem(name) : bm.Find(hash);
         if (!entry)
             return false;
+        const BlockAppearance* app = blocks->LookByName("minecraft:" + name);
+        const auto own = inventory && bedrockRendering && app && !app->carriedFaces[0]
+                             ? BedrockItemQuads(name, *app)
+                             : std::vector<ModelQuad>{};
         std::vector<const ModelQuad*> quads;
-        if (entry->direct) {
+        if (!own.empty()) {
+            for (const ModelQuad& q : own)
+                quads.push_back(&q);
+        } else if (entry->direct) {
             for (const ModelQuad& q : entry->quads)
                 quads.push_back(&q);
         } else {
@@ -833,7 +924,6 @@ namespace perlin::ui {
         }
         if (quads.empty())
             return false;
-        const BlockAppearance* app = blocks->LookByName("minecraft:" + name);
         glm::vec3 tint(1.0f);
         bool tinted = false;
         {
@@ -885,6 +975,39 @@ namespace perlin::ui {
             inventory ? &itemdisplay::LookupJava(name, itemdisplay::Context::Gui) : nullptr;
         return RasterIcon(iconQuads, GuiPose(display), display && display->found && display->frontLight, size,
                           out);
+    }
+
+    bool UiAssets::BakeServerBlockIcon(const std::string& key, Texture& out) {
+        const std::string id = key.substr(0, key.find_first_of(";@!#"));
+        CustomItemDef item;
+        if (!blocks || !blocks->Ready() || (serverBlocks.Item(id, item) && !item.icon.empty()))
+            return false;
+        const size_t hash = key.find('#');
+        const auto state = hash == std::string::npos
+                               ? 0u
+                               : static_cast<uint32_t>(std::strtoul(key.c_str() + hash + 1, nullptr, 10));
+        const std::vector<ModelQuad> quads = blocks->Geometry().ItemQuads(id, state);
+        std::unordered_map<int, std::vector<uint8_t>> tiles;
+        std::vector<IconQuad> iconQuads;
+        iconQuads.reserve(quads.size());
+        for (const ModelQuad& q : quads) {
+            const auto [tile, added] = tiles.try_emplace(q.tile);
+            if (added && !blocks->TilePixels(q.tile, tile->second))
+                tile->second.clear();
+            IconQuad& icon = iconQuads.emplace_back();
+            for (int i = 0; i < 4; i++) {
+                icon.p[i] = glm::vec3(q.pos[i][0], q.pos[i][1], q.pos[i][2]);
+                icon.uv[i] = glm::vec2(q.uv[i][0], q.uv[i][1]) / 16.0f;
+            }
+            icon.texture = &tile->second;
+            icon.texW = icon.texH = BlockLibrary::TilePx();
+            icon.shade = q.shade != 0;
+            icon.blend = blocks->AlphaOf(q.tile).translucent;
+        }
+        if (!RasterIcon(iconQuads, GuiPose(nullptr), false, 64, out))
+            return false;
+        CenterIconPixels(out);
+        return true;
     }
 
     void BakeCubeIcon(const ItemSprite& sprite, int size, Texture& out) {

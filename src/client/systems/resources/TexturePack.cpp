@@ -1,3 +1,4 @@
+#include "util/PackPath.hpp"
 #include "client/systems/resources/TexturePack.hpp"
 
 #include "client/systems/resources/JavaPack.hpp"
@@ -17,56 +18,53 @@
 #include <unordered_map>
 #include "util/Log.hpp"
 #include "util/FileIo.hpp"
+#include "util/SystemInfo.hpp"
 
 namespace perlin {
     namespace fs = std::filesystem;
 
     struct TexturePack::Impl {
+        struct Archive {
+            mz_zip_archive zip{};
+            FILE* file = nullptr;
+            bool open = false;
+            Archive() = default;
+            Archive(const Archive&) = delete;
+            Archive& operator=(const Archive&) = delete;
+            ~Archive() {
+                if (open)
+                    mz_zip_reader_end(&zip);
+                if (file)
+                    std::fclose(file);
+            }
+        };
         struct Layer {
             std::string runtimeOwner;
             runtime_assets::Files memory;
-            bool zipMode = false;
             bool java = false;
 
             bool legacyGui = false;
             std::string folder;
             std::unordered_map<std::string, std::string> folderIndex;
-            mz_zip_archive zip{};
-            FILE* zipFile = nullptr;
-            bool zipOpen = false;
+            // The layers of a pack read the same archive.
+            std::shared_ptr<Archive> archive;
             std::unordered_map<std::string, mz_uint> index;
             std::string label;
-            bool Active() const {
-                return zipMode ? zipOpen : !folder.empty();
-            }
-            ~Layer() {
-                Reset();
-            }
-            void Reset() {
-                if (zipOpen)
-                    mz_zip_reader_end(&zip);
-                if (zipFile)
-                    std::fclose(zipFile);
-                zipFile = nullptr;
-                zip = {};
-                zipOpen = false;
-                zipMode = false;
-                java = false;
-                legacyGui = false;
-                folder.clear();
-                folderIndex.clear();
-                index.clear();
-                label.clear();
-            }
+            PackOptions options;
+            // The Java sheet that pictures were cut from last, until other textures no longer need it.
+            std::string sheetPath;
+            Texture sheet;
+            int loadsWithoutSheet = 0;
         };
         std::vector<std::unique_ptr<Layer>> layers;
         std::string serverOverlay;
+        bool serverLoaded = false;
+        const PackChoices* choices = nullptr;
         mutable std::mutex mutex;
 
         void Reset() {
-            for (auto& l : layers)
-                l->Reset();
             layers.clear();
+            serverLoaded = false;
         }
     };
 
@@ -84,32 +82,34 @@ namespace perlin {
 
         std::vector<std::string> FolderFiles(const fs::path& dir) {
             std::vector<std::string> files;
+            const size_t inside = paths::PackName(dir / "x").size() - 1;
             std::error_code ec;
             for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec),
                  end;
                  !ec && it != end; it.increment(ec)) {
                 std::error_code entryError;
                 if (fs::is_regular_file(it->symlink_status(entryError)) && !entryError)
-                    files.push_back(it->path().lexically_relative(dir).generic_string());
+                    files.push_back(paths::PackName(it->path()).substr(inside));
             }
             std::ranges::sort(files);
             return files;
         }
 
-        using ArchiveEntries = std::vector<std::pair<std::string, mz_uint>>;
-        ArchiveEntries ZipEntries(mz_zip_archive& zip) {
-            ArchiveEntries entries;
+        // The paths in an archive, and the number of the entry behind each.
+        std::vector<std::string> ZipFiles(mz_zip_archive& zip, std::vector<mz_uint>& entries) {
+            std::vector<std::string> files;
             const mz_uint count = mz_zip_reader_get_num_files(&zip);
+            files.reserve(count);
             entries.reserve(count);
+            std::string path;
             for (mz_uint i = 0; i < count; ++i) {
-                mz_zip_archive_file_stat st{};
-                if (!mz_zip_reader_file_stat(&zip, i, &st) || mz_zip_reader_is_file_a_directory(&zip, i))
+                if (!ZipFileName(zip, i, path) || mz_zip_reader_is_file_a_directory(&zip, i) ||
+                    !packroots::Normalize(path))
                     continue;
-                auto path = packroots::Normalize(st.m_filename);
-                if (!path.empty())
-                    entries.emplace_back(std::move(path), i);
+                files.push_back(path);
+                entries.push_back(i);
             }
-            return entries;
+            return files;
         }
 
     }
@@ -123,6 +123,26 @@ namespace perlin {
     void TexturePack::SetServerOverlay(std::string path) {
         std::lock_guard lock(impl->mutex);
         impl->serverOverlay = std::move(path);
+        impl->serverLoaded = false;
+    }
+
+    void TexturePack::SetChoices(const PackChoices* choices) {
+        std::lock_guard lock(impl->mutex);
+        impl->choices = choices;
+    }
+
+    std::vector<PackOptions> TexturePack::Options() const {
+        std::lock_guard lock(impl->mutex);
+        std::vector<PackOptions> options;
+        for (const auto& layer : impl->layers)
+            if (!layer->options.id.empty())
+                options.push_back(layer->options);
+        return options;
+    }
+
+    bool TexturePack::ServerOverlayLoaded() const {
+        std::lock_guard lock(impl->mutex);
+        return impl->serverLoaded;
     }
 
     bool TexturePack::Active() const {
@@ -143,71 +163,103 @@ namespace perlin {
     }
 
     namespace {
+        // The first file whose lower-case path starts with `wanted`, or is it.
+        size_t FindFile(const std::vector<std::string>& files, const std::string& wanted, bool whole) {
+            std::string lower;
+            const auto found = std::ranges::find_if(files, [&](const std::string& path) {
+                if (whole ? path.size() != wanted.size() : path.size() < wanted.size())
+                    return false;
+                packroots::LowerInto(lower, path);
+                return lower.starts_with(wanted);
+            });
+            return static_cast<size_t>(found - files.begin());
+        }
+
+        PackOptions OptionsOf(TexturePack::Impl::Archive* archive, const fs::path& source,
+                              const std::string& path, const std::vector<std::string>& files,
+                              const std::vector<mz_uint>& entries, const std::string& name) {
+            std::string text, error;
+            if (!archive) {
+                file::Read(source / paths::PackPath(path), text);
+            } else if (const size_t at = FindFile(files, str::Lower(path), true); at != files.size()) {
+                size_t size = 0;
+                if (void* data = mz_zip_reader_extract_to_heap(&archive->zip, entries[at], &size, 0)) {
+                    text.assign(static_cast<const char*>(data), size);
+                    mz_free(data);
+                }
+            }
+            json::Value manifest;
+            json::Value::Parse(text, manifest, error);
+            return ReadPackOptions(manifest, name);
+        }
+
         bool OpenPackLayers(std::vector<std::unique_ptr<TexturePack::Impl::Layer>>& layers,
-                            const fs::path& source, const std::string& name, std::string& error) {
+                            const fs::path& source, const std::string& name, const PackChoices* choices,
+                            std::string& error) {
             using Layer = TexturePack::Impl::Layer;
             std::error_code ec;
             if (!fs::exists(source, ec)) {
-                error = "no such texture pack: " + source.generic_string();
+                error = "no such texture pack: " + paths::PackName(source);
                 return false;
             }
             const bool directory = fs::is_directory(source, ec);
             std::vector<std::string> files;
-            ArchiveEntries entries;
-            auto first = std::make_unique<Layer>();
+            std::vector<mz_uint> entries;
+            std::shared_ptr<TexturePack::Impl::Archive> archive;
             if (directory) {
                 files = FolderFiles(source);
             } else {
-                if (!OpenZipReader(first->zip, source, first->zipFile)) {
-                    error = "not a readable zip/mcpack archive: " + source.generic_string();
+                archive = std::make_shared<TexturePack::Impl::Archive>();
+                if (!OpenZipReader(archive->zip, source, archive->file,
+                                   MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY)) {
+                    error = "not a readable zip/mcpack archive: " + paths::PackName(source);
                     return false;
                 }
-                first->zipOpen = first->zipMode = true;
-                entries = ZipEntries(first->zip);
-                files.reserve(entries.size());
-                for (const auto& [path, index] : entries)
-                    files.push_back(path);
+                archive->open = true;
+                files = ZipFiles(archive->zip, entries);
             }
-            const auto roots = packroots::Discover(files);
+            auto roots = packroots::Discover(files);
             if (roots.empty()) {
-                error = "no supported resource-pack contents inside " + source.generic_string();
+                error = "no supported resource-pack contents inside " + paths::PackName(source);
                 return false;
+            }
+            PackOptions options;
+            const std::string main = roots.front().prefix;
+            if (!roots.front().java) {
+                options = OptionsOf(archive.get(), source, main + "manifest.json", files, entries, name);
+                const int chosen =
+                    (choices ? *choices : PackChoices{}).ChosenSubpack(options, sysinfo::TotalMemory());
+                if (chosen >= 0) {
+                    // Spelled as in the files, which matters on case-sensitive systems.
+                    const std::string wanted =
+                        main + "subpacks/" + options.subpacks[static_cast<size_t>(chosen)].folder + "/";
+                    if (const size_t inside = FindFile(files, str::Lower(wanted), false);
+                        inside != files.size())
+                        roots.insert(roots.begin(), {files[inside].substr(0, wanted.size()), false});
+                }
             }
             std::vector<std::unique_ptr<Layer>> opened;
             for (const auto& root : roots) {
-                auto layer = first ? std::move(first) : std::make_unique<Layer>();
+                auto layer = std::make_unique<Layer>();
                 layer->label = name;
                 layer->java = root.java;
-                if (directory) {
-                    layer->folder = (source / root.prefix).generic_string();
-                    const std::string prefix = str::Lower(root.prefix);
-                    for (const auto& path : files) {
-                        const auto lower = str::Lower(path);
-                        if (lower.starts_with(prefix))
-                            layer->folderIndex.emplace(lower.substr(prefix.size()),
-                                                       path.substr(prefix.size()));
-                    }
-                    layer->legacyGui = std::ranges::any_of(layer->folderIndex, [](const auto& entry) {
-                        return entry.first.starts_with("textures/gui/");
-                    });
-                } else {
-                    if (!layer->zipOpen) {
-                        if (!OpenZipReader(layer->zip, source, layer->zipFile)) {
-                            error = "could not open supplementary pack layer: " + source.generic_string();
-                            return false;
-                        }
-                        layer->zipOpen = layer->zipMode = true;
-                        entries = ZipEntries(layer->zip);
-                    }
-                    const std::string prefix = str::Lower(root.prefix);
-                    for (const auto& [path, index] : entries) {
-                        const std::string lower = str::Lower(path);
-                        if (lower.starts_with(prefix))
-                            layer->index.emplace(lower.substr(prefix.size()), index);
-                    }
-                    layer->legacyGui = std::ranges::any_of(layer->index, [](const auto& entry) {
-                        return entry.first.starts_with("textures/gui/");
-                    });
+                layer->archive = archive;
+                if (!root.java && root.prefix == main)
+                    layer->options = options;
+                if (directory)
+                    layer->folder = paths::PackName(source / paths::PackPath(root.prefix));
+                const std::string prefix = str::Lower(root.prefix);
+                std::string lower;
+                for (size_t i = 0; i < files.size(); ++i) {
+                    packroots::LowerInto(lower, files[i]);
+                    if (!lower.starts_with(prefix))
+                        continue;
+                    std::string inside = lower.substr(prefix.size());
+                    layer->legacyGui |= inside.starts_with("textures/gui/");
+                    if (directory)
+                        layer->folderIndex.emplace(std::move(inside), files[i].substr(prefix.size()));
+                    else
+                        layer->index.emplace(std::move(inside), entries[i]);
                 }
                 Log("textures", "opened {} layer '{}' ({})", name, root.prefix,
                     directory ? files.size() : layer->index.size());
@@ -226,22 +278,27 @@ namespace perlin {
         generation++;
         // Runtime layers are highest priority and remain mounted across user pack reloads.
         std::erase_if(impl->layers, [](const auto& layer) {
-            if (!layer->runtimeOwner.empty())
-                return false;
-            layer->Reset();
-            return true;
+            return layer->runtimeOwner.empty();
         });
         error.clear();
+        impl->serverLoaded = false;
+        const auto mount = [&](const std::string& directory, const std::string& name,
+                               const std::string& label, std::string& message) {
+            return paths::TryPack(directory, name, message, [&](const fs::path& source) {
+                return OpenPackLayers(impl->layers, source, label, impl->choices, message);
+            });
+        };
         if (!impl->serverOverlay.empty()) {
             std::string one;
-            if (!OpenPackLayers(impl->layers, fs::path(impl->serverOverlay), "server", one))
+            impl->serverLoaded = mount({}, impl->serverOverlay, "server", one);
+            if (!impl->serverLoaded)
                 error += one;
         }
         for (const std::string& name : names) {
             if (name.empty())
                 continue;
             std::string one;
-            if (!OpenPackLayers(impl->layers, fs::path(packsDir) / name, name, one))
+            if (!mount(packsDir, name, name, one))
                 error += (error.empty() ? "" : "; ") + one;
         }
         return !impl->layers.empty();
@@ -320,15 +377,15 @@ namespace perlin {
             }
             if (l->java || l->legacyGui)
                 for (const javapack::Source& source : javapack::Sources(rel)) {
-                    if (l->zipMode ? (l->zipOpen && l->index.contains(str::Lower(source.path)))
+                    if (l->archive ? l->index.contains(str::Lower(source.path))
                                    : l->folderIndex.contains(str::Lower(source.path)))
                         return true;
                 }
-            if (l->zipMode) {
-                if (l->zipOpen && l->index.contains(str::Lower(rel)))
+            if (l->archive) {
+                if (l->index.contains(str::Lower(rel)))
                     return true;
                 if (const size_t dot = rel.find_last_of('.');
-                    l->zipOpen && dot != std::string::npos &&
+                    dot != std::string::npos &&
                     l->index.contains(str::Lower(rel.substr(0, dot) + ".texture_set.json")))
                     return true;
             } else if (!l->folder.empty()) {
@@ -352,9 +409,7 @@ namespace perlin {
                        out.height > 0;
             }
             {
-                if (l->zipMode) {
-                    if (!l->zipOpen)
-                        return false;
+                if (l->archive) {
                     const auto it = l->index.find(str::Lower(rel));
                     if (it == l->index.end()) {
                         const size_t dot = rel.find_last_of('.');
@@ -365,7 +420,8 @@ namespace perlin {
                         if (setIt == l->index.end())
                             return false;
                         size_t setSize = 0;
-                        void* setData = mz_zip_reader_extract_to_heap(&l->zip, setIt->second, &setSize, 0);
+                        void* setData =
+                            mz_zip_reader_extract_to_heap(&l->archive->zip, setIt->second, &setSize, 0);
                         if (!setData)
                             return false;
                         std::string image;
@@ -387,8 +443,8 @@ namespace perlin {
                             if (imageIt == l->index.end())
                                 continue;
                             size_t imageSize = 0;
-                            void* imageData =
-                                mz_zip_reader_extract_to_heap(&l->zip, imageIt->second, &imageSize, 0);
+                            void* imageData = mz_zip_reader_extract_to_heap(&l->archive->zip, imageIt->second,
+                                                                            &imageSize, 0);
                             if (!imageData)
                                 continue;
                             const bool loaded = LoadTextureMemory(
@@ -400,7 +456,7 @@ namespace perlin {
                         return false;
                     }
                     size_t size = 0;
-                    void* data = mz_zip_reader_extract_to_heap(&l->zip, it->second, &size, 0);
+                    void* data = mz_zip_reader_extract_to_heap(&l->archive->zip, it->second, &size, 0);
                     if (!data)
                         return false;
                     const bool ok = LoadTextureMemory(static_cast<const unsigned char*>(data), size, out);
@@ -422,14 +478,12 @@ namespace perlin {
         }
 
         bool LoadJavaFile(TexturePack::Impl::Layer& l, const std::string& path, Texture& out) {
-            if (l.zipMode) {
-                if (!l.zipOpen)
-                    return false;
+            if (l.archive) {
                 const auto it = l.index.find(str::Lower(path));
                 if (it == l.index.end())
                     return false;
                 size_t size = 0;
-                void* data = mz_zip_reader_extract_to_heap(&l.zip, it->second, &size, 0);
+                void* data = mz_zip_reader_extract_to_heap(&l.archive->zip, it->second, &size, 0);
                 if (!data)
                     return false;
                 const bool ok = LoadTextureMemory(static_cast<const unsigned char*>(data), size, out);
@@ -441,18 +495,51 @@ namespace perlin {
                    out.width > 0 && out.height > 0;
         }
 
+        constexpr size_t kLargestKeptSheet = 16u << 20;
+        constexpr int kLoadsUntilSheetGoes = 256;
+
+        const Texture* JavaSheet(TexturePack::Impl::Layer& l, const std::string& path, Texture& scratch) {
+            if (l.sheetPath != path) {
+                if (!LoadJavaFile(l, path, scratch))
+                    return nullptr;
+                if (scratch.pixels.size() > kLargestKeptSheet)
+                    return &scratch;
+                l.sheet = std::move(scratch);
+                l.sheetPath = path;
+            }
+            l.loadsWithoutSheet = 0;
+            return &l.sheet;
+        }
+
+        void ReleaseUnusedSheet(TexturePack::Impl::Layer& l) {
+            if (l.sheetPath.empty() || ++l.loadsWithoutSheet < kLoadsUntilSheetGoes)
+                return;
+            l.sheetPath.clear();
+            l.sheet = {};
+        }
+
         bool LoadJava(TexturePack::Impl::Layer& l, const std::string& rel, Texture& out) {
+            Texture scratch;
             if (javapack::Compose(
                     rel,
-                    [&](const std::string& path, Texture& sheet) {
-                        return LoadJavaFile(l, path, sheet);
+                    [&](const std::string& path, Texture& copy) {
+                        const Texture* sheet = JavaSheet(l, path, scratch);
+                        if (sheet)
+                            copy = *sheet;
+                        return sheet != nullptr;
                     },
                     out))
                 return true;
             for (const javapack::Source& source : javapack::Sources(rel)) {
-                Texture sheet;
-                if (LoadJavaFile(l, source.path, sheet) && javapack::Crop(sheet, source, out))
+                if (source.Whole()) {
+                    if (LoadJavaFile(l, source.path, scratch)) {
+                        out = std::move(scratch);
+                        return true;
+                    }
+                } else if (const Texture* sheet = JavaSheet(l, source.path, scratch);
+                           sheet && javapack::Crop(*sheet, source, out)) {
                     return true;
+                }
             }
             return false;
         }
@@ -462,7 +549,8 @@ namespace perlin {
         return LoadCandidates({rel}, out);
     }
 
-    bool TexturePack::LoadCandidates(const std::vector<std::string>& paths, Texture& out) const {
+    bool TexturePack::LoadCandidates(const std::vector<std::string>& paths, Texture& out,
+                                     Match* match) const {
         std::lock_guard lock(impl->mutex);
 
         const auto finish = [&](const std::string& rel) {
@@ -470,13 +558,22 @@ namespace perlin {
                 UpgradeLegacySkinTexture(out);
             return true;
         };
-        for (const auto& l : impl->layers) {
+        for (const auto& l : impl->layers)
+            ReleaseUnusedSheet(*l);
+        for (size_t i = 0; i < impl->layers.size(); ++i) {
+            const auto& l = impl->layers[i];
             for (const auto& rel : paths)
-                if (LoadDirect(l.get(), rel, out))
+                if (LoadDirect(l.get(), rel, out)) {
+                    if (match)
+                        *match = {i, rel};
                     return finish(rel);
+                }
             for (const auto& rel : paths)
-                if ((l->java || l->legacyGui) && LoadJava(*l, rel, out))
+                if ((l->java || l->legacyGui) && LoadJava(*l, rel, out)) {
+                    if (match)
+                        match->java = true;
                     return finish(rel);
+                }
         }
         return false;
     }
@@ -527,14 +624,12 @@ namespace perlin {
             out.assign(it->second.begin(), it->second.end());
             return true;
         }
-        if (l->zipMode) {
-            if (!l->zipOpen)
-                return false;
+        if (l->archive) {
             const auto found = l->index.find(str::Lower(rel));
             if (found == l->index.end())
                 return false;
             size_t size = 0;
-            void* data = mz_zip_reader_extract_to_heap(&l->zip, found->second, &size, 0);
+            void* data = mz_zip_reader_extract_to_heap(&l->archive->zip, found->second, &size, 0);
             if (!data)
                 return false;
             out.assign(static_cast<const char*>(data), size);
@@ -546,11 +641,33 @@ namespace perlin {
         const auto found = l->folderIndex.find(str::Lower(rel));
         if (found == l->folderIndex.end())
             return false;
-        std::ifstream in(fs::path(l->folder) / found->second, std::ios::binary);
+        std::ifstream in(paths::PackPath(l->folder) / paths::PackPath(found->second), std::ios::binary);
         if (!in)
             return false;
         file::ReadRest(in, out);
         return true;
+    }
+
+    std::map<std::string, std::string>
+    TexturePack::LayerTexts(size_t layer, const std::function<bool(std::string_view)>& wanted) const {
+        std::vector<std::string> paths;
+        {
+            std::lock_guard lock(impl->mutex);
+            if (layer >= impl->layers.size() || impl->layers[layer]->java)
+                return {};
+            const auto pick = [&](const auto& index) {
+                for (const auto& entry : index)
+                    if (wanted(entry.first))
+                        paths.push_back(entry.first);
+            };
+            pick(impl->layers[layer]->index);
+            pick(impl->layers[layer]->folderIndex);
+        }
+        std::map<std::string, std::string> texts;
+        for (const std::string& path : paths)
+            if (std::string text; LayerReadText(layer, path, text))
+                texts.emplace(path, std::move(text));
+        return texts;
     }
 
     bool TexturePack::LayerLoad(size_t layer, const std::string& rel, Texture& out) const {
@@ -569,14 +686,12 @@ namespace perlin {
                     out.emplace_back(found->second.begin(), found->second.end());
                 continue;
             }
-            if (l->zipMode) {
-                if (!l->zipOpen)
-                    continue;
+            if (l->archive) {
                 const auto found = l->index.find(str::Lower(rel));
                 if (found == l->index.end())
                     continue;
                 size_t size = 0;
-                void* data = mz_zip_reader_extract_to_heap(&l->zip, found->second, &size, 0);
+                void* data = mz_zip_reader_extract_to_heap(&l->archive->zip, found->second, &size, 0);
                 if (!data)
                     continue;
                 out.emplace_back(static_cast<const char*>(data), size);
@@ -585,10 +700,9 @@ namespace perlin {
                 const auto found = l->folderIndex.find(str::Lower(rel));
                 if (found == l->folderIndex.end())
                     continue;
-                std::ifstream in(fs::path(l->folder) / found->second, std::ios::binary);
-                if (!in)
-                    continue;
-                out.emplace_back(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                if (std::string text;
+                    file::Read(paths::PackPath(l->folder) / paths::PackPath(found->second), text))
+                    out.push_back(std::move(text));
             }
         }
         return out;
@@ -596,6 +710,11 @@ namespace perlin {
 
     std::vector<std::string> TexturePack::ListFiles(const std::string& dirRel,
                                                     const std::string& suffix) const {
+        return ListFiles(dirRel, suffix, false);
+    }
+
+    std::vector<std::string> TexturePack::ListFiles(const std::string& dirRel, const std::string& suffix,
+                                                    bool recursive) const {
         std::lock_guard lock(impl->mutex);
         std::vector<std::string> out;
         std::string prefix = str::Lower(dirRel);
@@ -603,7 +722,8 @@ namespace perlin {
             prefix += '/';
         const std::string lowerSuffix = str::Lower(suffix);
         const auto matches = [&](const std::string& lowerPath) {
-            return lowerPath.starts_with(prefix) && lowerPath.find('/', prefix.size()) == std::string::npos &&
+            return lowerPath.starts_with(prefix) &&
+                   (recursive || lowerPath.find('/', prefix.size()) == std::string::npos) &&
                    lowerPath.size() >= lowerSuffix.size() &&
                    lowerPath.compare(lowerPath.size() - lowerSuffix.size(), lowerSuffix.size(),
                                      lowerSuffix) == 0;
@@ -616,17 +736,28 @@ namespace perlin {
                         out.push_back(path);
                 continue;
             }
-            if (l->zipMode) {
+            if (l->archive) {
                 for (const auto& [path, idx] : l->index)
+                    if (matches(path)) {
+                        std::string original;
+                        if (recursive && ZipFileName(l->archive->zip, idx, original) &&
+                            packroots::Normalize(original) && original.size() >= path.size())
+                            out.push_back(original.substr(original.size() - path.size()));
+                        else
+                            out.push_back(path);
+                    }
+            } else if (recursive) {
+                for (const auto& [path, original] : l->folderIndex)
                     if (matches(path))
-                        out.push_back(path);
+                        out.push_back(original);
             } else if (!l->folder.empty()) {
                 std::error_code ec;
-                for (const auto& entry : fs::directory_iterator(fs::path(l->folder) / dirRel, ec))
+                for (const auto& entry :
+                     fs::directory_iterator(paths::PackPath(l->folder) / paths::PackPath(dirRel), ec))
                     if (entry.is_regular_file(ec)) {
                         const std::string rel =
                             (dirRel.empty() || dirRel.back() == '/' ? dirRel : dirRel + "/") +
-                            entry.path().filename().string();
+                            paths::PackName(entry.path().filename());
                         if (matches(str::Lower(rel)))
                             out.push_back(rel);
                     }
@@ -641,7 +772,7 @@ namespace perlin {
             if (path.size() > 240 || path.find_first_of("\\:") != std::string::npos ||
                 path.find('\0') != std::string::npos || path.front() == '/')
                 return false;
-            for (const auto& part : fs::path(path))
+            for (const auto& part : paths::PackPath(path))
                 if (part == ".." || part == "." || part.empty())
                     return false;
             return true;
@@ -650,7 +781,7 @@ namespace perlin {
         bool AssetPath(const fs::path& root, const std::string& rel, fs::path& out) {
             out = root;
             std::error_code ec;
-            for (const auto& part : fs::path(rel)) {
+            for (const auto& part : paths::PackPath(rel)) {
                 if (part.empty())
                     continue;
                 out /= part;
@@ -673,7 +804,7 @@ namespace perlin {
         std::lock_guard lock(impl->mutex);
         std::vector<AssetLayer> out;
         for (const auto& layer : impl->layers)
-            out.push_back({layer->label, layer->java});
+            out.push_back({layer->label, layer->java, !layer->runtimeOwner.empty()});
         return {generation.load(), std::move(out)};
     }
     bool TexturePack::AssetRead(uint64_t version, uint32_t layer, const std::string& path,
@@ -691,24 +822,23 @@ namespace perlin {
             out = it->second;
             return true;
         }
-        if (l->zipMode) {
-            if (!l->zipOpen)
-                return false;
+        if (l->archive) {
             const auto it = l->index.find(str::Lower(path));
             if (it == l->index.end())
                 return false;
             mz_zip_archive_file_stat st{};
-            if (!mz_zip_reader_file_stat(&l->zip, it->second, &st) || st.m_uncomp_size > limit ||
+            if (!mz_zip_reader_file_stat(&l->archive->zip, it->second, &st) || st.m_uncomp_size > limit ||
                 st.m_is_directory)
                 return false;
             out.resize(static_cast<size_t>(st.m_uncomp_size));
             uint8_t dummy = 0;
-            return mz_zip_reader_extract_to_mem(&l->zip, it->second, out.empty() ? &dummy : out.data(),
-                                                out.size(), 0) != 0;
+            return mz_zip_reader_extract_to_mem(&l->archive->zip, it->second,
+                                                out.empty() ? &dummy : out.data(), out.size(), 0) != 0;
         }
         fs::path file;
         const auto found = l->folderIndex.find(str::Lower(path));
-        if (l->folder.empty() || found == l->folderIndex.end() || !AssetPath(l->folder, found->second, file))
+        if (l->folder.empty() || found == l->folderIndex.end() ||
+            !AssetPath(paths::PackPath(l->folder), found->second, file))
             return false;
         std::error_code ec;
         if (!fs::is_regular_file(file, ec) || ec)
@@ -750,19 +880,19 @@ namespace perlin {
             for (const auto& [path, _] : l->memory)
                 if (!add(path))
                     return false;
-        } else if (l->zipMode) {
+        } else if (l->archive) {
             for (const auto& [path, index] : l->index)
                 if (!add(path))
                     return false;
         } else {
             fs::path folder;
-            if (l->folder.empty() || !AssetPath(l->folder, directory, folder))
+            if (l->folder.empty() || !AssetPath(paths::PackPath(l->folder), directory, folder))
                 return false;
             std::error_code ec;
             for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
                 if (it->symlink_status(ec).type() != fs::file_type::regular)
                     continue;
-                if (!add((directory.empty() ? "" : directory + "/") + it->path().filename().string()))
+                if (!add((directory.empty() ? "" : directory + "/") + paths::PackName(it->path().filename())))
                     return false;
             }
             if (ec)

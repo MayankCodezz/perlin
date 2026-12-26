@@ -13,8 +13,13 @@ namespace perlin::session {
     class InventoryActions {
     public:
         virtual bool Busy() const = 0;
+        // Something waits to be sent until the player stops walking.
+        virtual bool NeedsStandstill() const {
+            return false;
+        }
         virtual void ClickSlot(int addr, bool right) = 0;
         virtual void ShiftClick(int addr) = 0;
+        virtual void AutoPlaceOne(int) {}
         virtual bool SelectHotbarSlot(int slot) = 0;
         virtual void HotbarKey(int addr, int hotbar) = 0;
         virtual void SwapOffhand(int addr) = 0;

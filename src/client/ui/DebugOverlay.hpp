@@ -9,6 +9,7 @@ namespace perlin::ui {
         std::string version;
         int fps = 0;
         int lowFps = 0;
+        int displayedFps = -1; // unavailable without presentation feedback
         int renderedFps = 0; // below fps when frame generation adds frames
         int maxFps = 0;
         bool vsync = false;
@@ -40,7 +41,7 @@ namespace perlin::ui {
         std::string cpuName;
         int displayW = 0, displayH = 0;
         std::string displayVendor, gpuLine1, gpuLine2;
-        std::string customSky;
+        std::string customSky, shaderStatus;
 
         struct Target {
             bool valid = false;

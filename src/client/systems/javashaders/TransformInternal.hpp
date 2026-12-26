@@ -2,6 +2,8 @@
 #include "client/systems/javashaders/Transform.hpp"
 #include "client/systems/javashaders/GlslTokens.hpp"
 #include <map>
+#include <regex>
+#include <string_view>
 #include <unordered_set>
 
 namespace perlin::jshader::transform {
@@ -30,12 +32,16 @@ namespace perlin::jshader::transform {
         struct Name {
             std::string name;
             std::string arraySize;
+            int arrayDimensions = 0;
             std::string init;
         };
         std::vector<Name> names;
         bool valid = false;
     };
 
+    // Finds what regex_search finds from this position on, for an expression that starts with the literal.
+    size_t FindMatch(const std::string& text, std::string_view literal, const std::regex& expression,
+                     std::smatch& match, size_t from = 0);
     int TypeSlots(const std::string& type);
     int StructSlots(const std::string& source, const std::string& name, int depth = 0);
     bool IsPlainVaryingType(const std::string& t);

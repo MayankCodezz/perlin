@@ -3,6 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace perlin {
+    class GameSession;
+}
+
 namespace perlin::screen {
 
     enum class Id : uint8_t {
@@ -18,13 +22,14 @@ namespace perlin::screen {
         Bed,
         Chat,
         Asset,
+        Emotes,
     };
 
-    inline constexpr std::size_t kScreenCount = static_cast<std::size_t>(Id::Asset) + 1;
+    inline constexpr std::size_t kScreenCount = static_cast<std::size_t>(Id::Emotes) + 1;
 
     inline constexpr std::array<Id, kScreenCount> kUpdateOrder = {
-        Id::Title, Id::Disconnect, Id::Loading, Id::Replay, Id::Credits, Id::Death,
-        Id::Form,  Id::Inventory,  Id::Pause,   Id::Bed,    Id::Chat,    Id::Asset,
+        Id::Title,     Id::Disconnect, Id::Loading, Id::Replay, Id::Credits, Id::Death,  Id::Form,
+        Id::Inventory, Id::Pause,      Id::Bed,     Id::Chat,   Id::Asset,   Id::Emotes,
     };
 
     constexpr bool UpdateOrderIsPermutation() {
@@ -69,6 +74,8 @@ namespace perlin::screen {
             return open;
         }
         virtual Claim Update(Frame& frame) = 0;
+        // Finishes what the player was doing. The manager closes the screen.
+        virtual void Leave(GameSession*) {}
 
     private:
         friend class Manager;

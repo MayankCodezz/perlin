@@ -3,6 +3,7 @@
 #include "client/systems/javashaders/PackSource.hpp"
 #include "client/systems/javashaders/Properties.hpp"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <set>
@@ -10,7 +11,7 @@
 #include <vector>
 
 namespace perlin::jshader {
-    enum class Stage { Vertex, Geometry, Fragment, Compute };
+    enum class Stage { Vertex, Geometry, Fragment, Compute, TessControl, TessEvaluation };
 
     struct Directives {
         std::map<std::string, std::string> constants;
@@ -22,9 +23,15 @@ namespace perlin::jshader {
     struct ProgramSource {
         std::string name;
         std::string sourceName;
-        ExpandedSource vertex, geometry, fragment;
+        ExpandedSource vertex, geometry, fragment, tessControl, tessEvaluation;
+        bool hasTessControlFile = false, hasTessEvaluationFile = false;
+        bool HasTessellation() const {
+            return hasTessControlFile || hasTessEvaluationFile || !tessControl.text.empty() ||
+                   !tessEvaluation.text.empty() || !tessControl.ok || !tessEvaluation.ok;
+        }
         std::vector<ExpandedSource> compute;
         std::vector<int> drawBuffers;
+        std::array<bool, 16> colorMips{};
         bool hasDrawBuffersTag = false;
         bool found = false;
     };
@@ -117,7 +124,10 @@ namespace perlin::jshader {
 
     private:
         std::string FindFile(const std::string& base, const char* ext) const;
-        std::shared_ptr<ProgramSource> Load(const std::string& name);
+        struct Loading;
+        std::shared_ptr<ProgramSource> Program(const std::string& name, Loading& loading);
+        std::shared_ptr<ProgramSource> Load(const std::string& name, Loading& loading);
+        void ListPrograms();
         void LoadProperties();
         void ScanOptions();
         void LoadIdTables();
@@ -132,6 +142,9 @@ namespace perlin::jshader {
         std::set<std::string> activeFeatures;
         std::vector<std::string> missingFeatures;
         std::vector<ShaderOption> options;
+        std::map<std::string, std::vector<std::string>> declaredValues;
+        std::set<std::string> shaderFiles;
+        std::set<std::string> programNames;
         std::string dimension;
         std::string dimensionToken;
         Properties dimensionProps;
@@ -140,7 +153,7 @@ namespace perlin::jshader {
         bool ProgramEnabledUncached(const std::string& name) const;
         std::map<std::string, std::shared_ptr<ProgramSource>> cache;
 
-        mutable std::map<std::string, bool> existsCache, enabledCache;
+        mutable std::map<std::string, bool> enabledCache;
         mutable std::map<std::string, std::vector<std::string>> chainCache;
         Directives directives;
         bool directivesLoaded = false;

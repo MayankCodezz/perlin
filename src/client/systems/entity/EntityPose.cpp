@@ -1,25 +1,30 @@
+#include "world/movement/java/1.20.1/Physics.hpp"
 #include "client/systems/entity/EntityView.hpp"
+#include "client/systems/entity/AnimationRules.hpp"
+#include "client/systems/entity/HeldItemView.hpp"
+#include "client/systems/entity/HeldUse.hpp"
 #include "client/systems/entity/EntityHost.hpp"
+#include "client/systems/entity/AnimalVariables.hpp"
+#include "client/systems/entity/MobVariables.hpp"
 #include "client/systems/entity/BedrockAnimation.hpp"
-#include "client/systems/model/ProjectileMotion.hpp"
+#include "client/systems/actor/ProjectileMotion.hpp"
 #include "client/systems/entity/GeometryPolicy.hpp"
 #include <string_view>
-#include "client/systems/attachable/AnimationStyle.hpp"
+#include "client/systems/actor/SpearTiming.hpp"
 #include "client/systems/entity/EntityRenderer.hpp"
 #include "client/systems/entity/NametagGlyphMesh.hpp"
-#include "client/systems/model/ClassicVisuals.hpp"
+#include "client/systems/actor/ClassicVisuals.hpp"
 #include "client/systems/text/FontTexture.hpp"
 #include "client/systems/entity/EntityColor.hpp"
-#include "world/level/block/BlockPalette.hpp"
+#include "world/level/block/Blocks.hpp"
 #include "client/systems/entity/CapeGeometry.hpp"
 #include "client/systems/entity/CapePhysics.hpp"
 
 #include <cstdio>
-#include "util/Env.hpp"
 #include "client/systems/diagnostics/ProfileSettings.hpp"
 #include "util/Paths.hpp"
 #include "client/systems/entity/EntityQuery.hpp"
-#include "client/systems/entity/EntityScale.hpp"
+#include "client/systems/actor/EntityScale.hpp"
 #include "client/systems/entity/JavaAnimation.hpp"
 #include "client/systems/hand/HandRenderer.hpp"
 #include "client/systems/sprites/ItemData.hpp"
@@ -36,8 +41,8 @@
 #include <algorithm>
 #include <map>
 #include <string>
-#include <unordered_set>
 #include <deque>
+#include <functional>
 #include <cmath>
 #include <ranges>
 #include <cstdlib>
@@ -46,7 +51,7 @@
 #include "util/Log.hpp"
 #include "client/systems/resources/Brand.hpp"
 #include "client/systems/resources/TextureLoader.hpp"
-#include "client/systems/sprites/PerlinBadge.hpp"
+#include "client/systems/sprites/ClientBadge.hpp"
 #include "util/Strings.hpp"
 #include "util/Angles.hpp"
 
@@ -59,9 +64,6 @@ namespace perlin::entity {
     namespace {
 
         void ApplyJavaCrouch(attachable::Pose& pose, const attachable::Geometry* g) {
-            static const float zs = PERLIN_ENV("PERLIN_ZSIGN")
-                                        ? static_cast<float>(std::atof(PERLIN_ENV("PERLIN_ZSIGN")))
-                                        : -1.0f;
             const auto find = [&](const char* name) -> const attachable::Bone* {
                 if (g)
                     for (const auto& b : g->bones)
@@ -92,15 +94,19 @@ namespace perlin::entity {
             const auto refit = [&](const char* name, glm::vec3 fallbackPivot, float down, float extraX) {
                 auto& x = pose[name];
                 const glm::vec3 c = pivotOf(name, fallbackPivot);
+                const glm::mat4 lowered =
+                    glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -down, 0.0f)) * oldBody;
                 glm::vec3 rot = x.rotation;
                 rot.x += extraX;
-                const glm::mat4 desired = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -down, 0.0f)) *
-                                          oldBody * local(name, c, rot, x.position);
+                if (x.entityRelativeRotation) {
+                    // The torso does not turn this bone, only its joint moves.
+                    x.rotation = rot;
+                    x.position = glm::vec3(invNew * lowered * glm::vec4(c + x.position, 1.0f)) - c;
+                    return;
+                }
+                const glm::mat4 desired = lowered * local(name, c, rot, x.position);
                 const glm::mat4 fit = invNew * desired;
-                const float b = std::asin(std::clamp(-fit[0][2], -1.0f, 1.0f));
-                const float cc = std::atan2(fit[1][2], fit[2][2]);
-                const float a = std::atan2(fit[0][1], fit[0][0]);
-                const glm::vec3 euler(-glm::degrees(cc), glm::degrees(b), glm::degrees(a) / zs);
+                const glm::vec3 euler = attachable::AnglesZYX(glm::mat3(fit));
                 x.rotation = euler - restOf(name);
                 const glm::mat3 r(attachable::EulerZYX(euler));
                 const glm::vec3 t(fit[3]);
@@ -156,37 +162,86 @@ namespace perlin::entity {
     }
 
     namespace {
-        const float kAttachDrop = PERLIN_ENV("PERLIN_ATTACH_DROP")
-                                      ? static_cast<float>(std::atof(PERLIN_ENV("PERLIN_ATTACH_DROP")))
-                                      : -24.0f;
+        constexpr float kAttachDrop = -24.0f;
+
+        float MaxUseTicks(const std::string& item, const CrossbowState& crossbow) {
+            if (EmptyHand(item))
+                return 0.0f;
+            switch (HeldUseOf(item)) {
+            case HeldUse::Crossbow:
+                return static_cast<float>(bedrock::CrossbowChargeTicks(crossbow.quickCharge));
+            case HeldUse::Food:
+                return static_cast<float>(items::find(item).useTicks);
+            case HeldUse::Spyglass:
+                return 1200.0f;
+            default:
+                return 72000.0f;
+            }
+        }
+    }
+
+    namespace {
+        // Lists that every pose fills again.
+        struct Scratch {
+            // What the actor, a layer with its own joints and one piece of armor wear.
+            Pose pose, fitted, wings, offsets;
+            molang::Scope player;
+            std::string geometryName, textureName;
+            std::vector<std::string> materialNames;
+            std::vector<std::pair<std::string_view, std::string_view>> materialRules;
+            std::vector<std::pair<std::string_view, bool>> visibility;
+            std::vector<std::string_view> materials, controllers;
+            // The bones of the last layer before any was hidden, and their skeleton.
+            std::vector<glm::mat4> worlds;
+            const attachable::Geometry* posed = nullptr;
+        };
     }
 
     bool EntityRenderer::Build(const Entity& e, View& v, const FrameIn& in, std::vector<Layer>& layers,
                                float& outScale, bool paperDoll) {
-        struct FpPoseGuard {
-            FpPoseGuard(bool on) {
-                attachable::gFirstPersonPose = on;
-            }
-            ~FpPoseGuard() {
-                attachable::gFirstPersonPose = false;
-            }
-        } fpPoseGuard(v.fp);
-        const ClientEntityDef* def = assets.Entity(e.type);
+        const AnimationRules& rules = animations.For(e);
+        const PlayerLook look = v.fp ? animations.firstPerson : animations.thirdPerson;
+        const bool javaLook = animations.thirdPerson == PlayerLook::Java;
+        const bool builtinPlayer = e.isPlayer && look == PlayerLook::Bedrock;
+        const bool nativePlayerActor = builtinPlayer && !rules.java;
+        const ClientEntityDef* def = assets.Entity(e.type, builtinPlayer);
         if (!def)
             return false;
         EntityHost host;
         host.e = &e;
-        host.dt = v.dt;
+        if (in.time < v.posedAt)
+            v.playing.clear();
+        // A pose can be reused for a few frames, and one frame can need it twice.
+        host.dt = v.posedAt < 0 || in.time < v.posedAt
+                      ? v.dt
+                      : static_cast<float>(std::min(in.time - v.posedAt, 0.25));
+        v.posedAt = in.time;
         host.now = in.time;
         host.partial = in.partialTick;
-        host.classic = anim::ClassicThirdPerson(in.bedrockAnimations);
+        host.classic = javaLook;
+        host.java = rules.java;
+        host.bedrock = !rules.java && animations.thirdPerson == PlayerLook::Bedrock;
         host.walkDistance = v.walkDistance;
         if (e.isSelf)
             host.swingDuration = in.ownSwingDuration;
         host.limbSwing = v.limbSwing;
         host.limbAmount = v.limbAmount;
-        host.groundSpeed = v.groundSpeed;
-        host.verticalSpeed = v.verticalSpeed;
+        if (nativePlayerActor) {
+            const auto walk = v.gait.Walk(static_cast<float>(v.limbAcc / 0.05));
+            host.limbSwing = walk.distance;
+            host.limbAmount = walk.speed;
+            if (e.Has(flag::Gliding))
+                host.glidingSpeed = bedrock::GlidingSpeed(v.glideVelocity);
+        }
+        if (!e.isPlayer && !javaLook && !rules.java && e.ticked) {
+            // The whole step of the last tick, so that a picture between two ticks never reads zero.
+            const glm::dvec3 step = (e.pos - e.prevPos) * 20.0;
+            host.groundSpeed = static_cast<float>(glm::length(step));
+            host.verticalSpeed = static_cast<float>(step.y);
+        } else {
+            host.groundSpeed = v.groundSpeed;
+            host.verticalSpeed = v.verticalSpeed;
+        }
         host.capeFlap = v.capeFlap;
         host.bodyYaw = v.yaw;
         host.headYaw = v.headYaw;
@@ -198,126 +253,181 @@ namespace perlin::entity {
         host.yawSpeed = v.yawSpeed;
         host.standAmount = v.standAmount;
         host.sitAmount = v.sitAmount;
-        host.swimAmount = v.swimAmount;
-        host.swimTime = v.swimTime;
+        const bool bedrockMob = !e.isPlayer && !javaLook;
+        host.swimAmount = nativePlayerActor || bedrockMob
+                              ? v.swimBlend.Sample(static_cast<float>(v.limbAcc / 0.05))
+                              : v.swimAmount;
+        host.swimTime = static_cast<float>(v.swimTime);
         host.lieAmount = v.lieAmount;
         host.swellAmount = v.swellAmount;
         host.hurtTime = v.hurtTimer * 20.0f;
         host.deathTicks = v.deathTime * 20.0f;
+        host.attackTime = v.attackTime;
         host.pos = v.pos;
         host.camera = in.camera;
         host.cameraYaw = in.cameraYaw;
         host.cameraPitch = in.cameraPitch;
         host.firstPerson = v.fp;
+        host.inUi = paperDoll;
+        host.packSettings = &assets.packSettings;
+        host.offhandParity = rules.offhandParity;
         {
-            host.useOffhand = e.isSelf && in.ownUseOffhand && !e.offHand.empty();
+            host.useOffhand = e.isSelf ? in.ownUseOffhand && !e.offHand.empty() : rules.remoteUsesOffhand(e);
             const std::string& usedItem = host.useOffhand ? e.offHand : e.mainHand;
-            float maxUse = usedItem.empty() || usedItem == "minecraft:air" ? 0.0f : 72000.0f;
-            if (usedItem == "minecraft:crossbow")
-                maxUse = 25.0f;
-            else if (ui::IsFood(usedItem))
-                maxUse = 32.0f;
-            else if (usedItem == "minecraft:spyglass")
-                maxUse = 1200.0f;
-            host.maxUseTicks = maxUse;
+            host.maxUseTicks =
+                MaxUseTicks(usedItem, host.useOffhand ? e.offHandCrossbow : e.mainHandCrossbow);
             if (v.fp && fp) {
                 host.using_ = fp->using_;
                 host.usedTicks = fp->usedTicks;
                 host.blocking = fp->blocking;
                 host.offArmHeight = fp->offArmHeight;
             } else {
-                host.using_ = e.Has(flag::UsingItem) || e.AimingBow();
-                host.usedTicks = host.using_ ? static_cast<float>((v.now - v.usingSince) * 20.0) : 0.0f;
-                host.blocking =
-                    e.Has(flag::Blocking) ||
-                    (host.using_ && (usedItem == "minecraft:shield" || e.offHand == "minecraft:shield"));
+                host.using_ = v.usingSince.has_value();
+                host.usedTicks = host.using_ ? static_cast<float>((v.now - *v.usingSince) * 20.0) : 0.0f;
+                if (e.isSelf && animations.thirdPerson == PlayerLook::Bedrock)
+                    if (const auto ticks =
+                            rules.ownUseTicks(usedItem, {in.ownRangedUseTicks, in.ownConsumeTicks,
+                                                         in.ownSpyglassScope, in.ownUsedItem})) {
+                        host.using_ = *ticks >= 0.0f;
+                        host.usedTicks = std::max(0.0f, *ticks);
+                    }
+                host.blocking = rules.blocking(host);
             }
         }
         v.blockingShield = host.blocking;
+        v.nativeItemUse = {host.using_ ? host.usedTicks : -1.0f, host.useOffhand};
         host.timeOfDay = std::fmod(in.worldTicks, 24000.0) / 24000.0;
         host.day = std::floor(in.worldTicks / 24000.0);
-        v.scope.host = &host;
-        v.scope.queryCache.clear();
-        v.scope.cacheQueries = true;
-        struct CacheGuard {
+        // Native poses only need a fresh render scope. Keep any pack variables
+        // and script initialization in the persistent scope for the other mode.
+        thread_local Scratch scratch;
+        if (builtinPlayer)
+            scratch.player = bedrock::PlayerRenderScope(host, v.fp && fp ? fp->attackTime : v.attackTime,
+                                                        paperDoll, std::move(scratch.player.variables));
+        molang::Scope& scope = builtinPlayer ? scratch.player : v.scope;
+        struct HostGuard {
             molang::Scope& sc;
-            ~CacheGuard() {
-                sc.cacheQueries = false;
-                sc.queryCache.clear();
+            HostGuard(molang::Scope& sc, molang::Host& host) : sc(sc) {
+                sc.host = &host;
             }
-        } cacheGuard{v.scope};
+            ~HostGuard() {
+                sc.host = nullptr;
+            }
+        } hostGuard{scope, host};
+        // The clips a server plays on a player use the names and variables of the packs.
+        const ClientEntityDef* extras =
+            e.isPlayer && look != PlayerLook::Java && !v.fp ? assets.PlayerExtras() : nullptr;
+        const bool scripted = !builtinPlayer || extras || (!e.serverAnimations.empty() && !v.fp);
+        const ClientEntityDef& scripts = builtinPlayer && scripted ? *assets.Entity(e.type) : *def;
+        std::optional<HostGuard> scriptGuard;
+        if (builtinPlayer && scripted)
+            scriptGuard.emplace(v.scope, host);
         v.hasArmR = v.hasArmL = false;
-        v.hasItemR = v.hasItemL = false;
-        auto& vars = v.scope.variables;
-        for (const auto& name : v.localVariableNames)
-            if (!e.molangVariables.contains(name))
-                vars.erase(name);
-        v.localVariableNames.clear();
-        for (const auto& [name, value] : e.molangVariables)
-            v.localVariableNames.push_back(name);
-        vars["attack_time"] = Value::Num(v.attackTime);
-        vars["gliding_speed_value"] = Value::Num(1.0);
-        vars["is_first_person"] = Value::Num(v.fp ? 1 : 0);
-        if (v.fp && fp) {
-            vars["attack_time"] = Value::Num(fp->attackTime);
-            vars["player_arm_height"] = Value::Num(fp->armHeight);
-            vars["bob_animation"] = Value::Num(fp->bob ? 1 : 0);
-            vars["short_arm_offset_right"] = Value::Num(0);
-            vars["short_arm_offset_left"] = Value::Num(0);
-            vars["is_using_vr"] = Value::Num(0);
-            vars["is_vertical_splitscreen"] = Value::Num(0);
-            vars["is_horizontal_splitscreen"] = Value::Num(0);
-        }
-        vars["map_face_icon"] = Value::Num(0);
-        vars["player_x_rotation"] = Value::Num(v.pitch);
-        vars["is_paperdoll"] = Value::Num(paperDoll);
-        vars["is_brandishing_spear"] = Value::Num(0);
-        for (const auto& [name, value] : e.molangVariables)
-            vars[name] = Value::Num(value);
-        if (!v.initialised) {
-            v.initialised = true;
-            for (const auto& s : def->initialize)
-                s->Eval(v.scope);
-        }
-        for (const auto& [name, value] : e.molangVariables)
-            vars[name] = Value::Num(value);
-        for (const auto& s : def->preAnimation)
-            s->Eval(v.scope);
-        for (const auto& [name, value] : e.molangVariables)
-            vars[name] = Value::Num(value);
-        if (e.isPlayer) {
-            vars["swim_amount"] = Value::Num(v.swimAmount);
-            vars["is_holding_right"] = Value::Num(e.mainHand.empty() ? 0.0 : 1.0);
-            vars["is_holding_left"] = Value::Num(e.offHand.empty() ? 0.0 : 1.0);
-            vars["is_holding_spyglass"] =
-                Value::Num(e.Has(flag::UsingItem) && e.mainHand == "minecraft:spyglass" ? 1.0 : 0.0);
-            vars["is_tooting_goat_horn"] =
-                Value::Num(e.Has(flag::UsingItem) && e.mainHand == "minecraft:goat_horn" ? 1.0 : 0.0);
-            vars["is_using_brush"] =
-                Value::Num(e.Has(flag::UsingItem) && e.mainHand == "minecraft:brush" ? 1.0 : 0.0);
+        v.hasItemR = v.hasItemL = v.hasHeadItem = false;
+        if (scripted) {
+            molang::Scope& script = v.scope;
+            // Interned once: per-frame variable updates use symbols, not strings.
+            static const molang::Symbol kAttackTime = molang::Intern("attack_time"),
+                                        kGlidingSpeed = molang::Intern("gliding_speed_value"),
+                                        kFirstPerson = molang::Intern("is_first_person"),
+                                        kArmHeight = molang::Intern("player_arm_height"),
+                                        kBob = molang::Intern("bob_animation"),
+                                        kShortArmRight = molang::Intern("short_arm_offset_right"),
+                                        kShortArmLeft = molang::Intern("short_arm_offset_left"),
+                                        kVr = molang::Intern("is_using_vr"),
+                                        kVerticalSplit = molang::Intern("is_vertical_splitscreen"),
+                                        kHorizontalSplit = molang::Intern("is_horizontal_splitscreen"),
+                                        kMapFace = molang::Intern("map_face_icon"),
+                                        kXRotation = molang::Intern("player_x_rotation"),
+                                        kPaperDoll = molang::Intern("is_paperdoll"),
+                                        kSpear = molang::Intern("is_brandishing_spear"),
+                                        kSwim = molang::Intern("swim_amount"),
+                                        kHoldingRight = molang::Intern("is_holding_right"),
+                                        kHoldingLeft = molang::Intern("is_holding_left"),
+                                        kSpyglass = molang::Intern("is_holding_spyglass"),
+                                        kGoatHorn = molang::Intern("is_tooting_goat_horn"),
+                                        kBrush = molang::Intern("is_using_brush");
+            auto& vars = script.variables;
+            for (const auto& name : v.localVariableNames)
+                if (!e.molangVariables.contains(name))
+                    vars.erase(name);
+            v.localVariableNames.clear();
+            // Server-provided overrides, resolved to symbols once per frame and
+            // reapplied after each script stage.
+            thread_local std::vector<std::pair<molang::Symbol, double>> overrides;
+            overrides.clear();
+            for (const auto& [name, value] : e.molangVariables) {
+                v.localVariableNames.push_back(name);
+                overrides.emplace_back(molang::Intern(name), value);
+            }
+            const auto applyOverrides = [&] {
+                for (const auto& [id, value] : overrides)
+                    vars.SetNumber(id, value);
+            };
+            vars.SetNumber(kAttackTime, v.attackTime);
+            vars.SetNumber(kGlidingSpeed, 1.0);
+            vars.SetNumber(kFirstPerson, v.fp ? 1 : 0);
+            if (v.fp && fp) {
+                vars.SetNumber(kAttackTime, fp->attackTime);
+                vars.SetNumber(kArmHeight, fp->armHeight);
+                vars.SetNumber(kBob, fp->bob ? 1 : 0);
+                vars.SetNumber(kShortArmRight, 0);
+                vars.SetNumber(kShortArmLeft, 0);
+                vars.SetNumber(kVr, 0);
+                vars.SetNumber(kVerticalSplit, 0);
+                vars.SetNumber(kHorizontalSplit, 0);
+            }
+            vars.SetNumber(kMapFace, 0);
+            vars.SetNumber(kXRotation, v.pitch);
+            vars.SetNumber(kPaperDoll, paperDoll);
+            vars.SetNumber(kSpear, 0);
+            if (bedrockMob)
+                SetMobVariables(host, vars);
+            applyOverrides();
+            if (!v.initialised) {
+                v.initialised = true;
+                script.random.Seed(e.runtimeId ^ (static_cast<uint64_t>(e.uniqueId) << 1));
+                for (const auto& s : scripts.initialize)
+                    s->Eval(script);
+            }
+            applyOverrides();
+            for (const auto& s : scripts.preAnimation)
+                s->Eval(script);
+            applyOverrides();
+            if (e.isPlayer) {
+                const HeldUse tool = e.Has(flag::UsingItem) ? HeldUseOf(e.mainHand) : HeldUse::None;
+                vars.SetNumber(kSwim, host.swimAmount);
+                vars.SetNumber(kHoldingRight, e.mainHand.empty() ? 0.0 : 1.0);
+                vars.SetNumber(kHoldingLeft, e.offHand.empty() ? 0.0 : 1.0);
+                vars.SetNumber(kSpyglass, tool == HeldUse::Spyglass);
+                vars.SetNumber(kGoatHorn, tool == HeldUse::Horn);
+                vars.SetNumber(kBrush, tool == HeldUse::Brush);
+            }
         }
 
         // Resolve the actual network skin before any bone queries, animations or
         // attachment transforms. Stock skeletons are not a valid bind pose for
         // arbitrary player geometry.
         const attachable::Geometry* playerGeometry = nullptr;
-        const attachable::GeometryLibrary* playerGeometryLibrary = nullptr;
+        GeometryEntry<attachable::GeometryLibrary>* library = nullptr;
         if (e.isPlayer && e.skin) {
             const SkinData& s = *e.skin;
-            skinOwners[s.serial] = e.skin;
             const std::string name =
                 s.geometryName.empty() && s.slim ? "geometry.humanoid.customSlim" : s.geometryName;
-            if (!s.geometryJson.empty() && !s.legacyUpgraded) {
-                auto& library = skinGeometry[s.serial];
-                if (!library) {
-                    library = std::make_unique<attachable::GeometryLibrary>();
-                    library->Load(s.geometryJson);
-                }
-                playerGeometryLibrary = library.get();
-                playerGeometry = playerGeometryLibrary->Find(name);
+            {
+                std::lock_guard lock(sharedMutex);
+                skinOwners[s.serial] = e.skin;
+                if (!s.geometryJson.empty() && !s.legacyUpgraded)
+                    library = &skinGeometry[s.serial];
+            }
+            if (library) {
+                std::call_once(library->ready, [&] {
+                    library->value.Load(s.geometryJson);
+                });
+                playerGeometry = library->value.Find(name);
             }
             if (!playerGeometry && !name.empty())
-                playerGeometry = assets.geometries.Find(name);
+                playerGeometry = assets.Geometry(name, builtinPlayer);
             if (s.legacyUpgraded && playerGeometry && playerGeometry->textureHeight == 32)
                 playerGeometry = nullptr;
         }
@@ -325,20 +435,20 @@ namespace perlin::entity {
         for (const auto& rcRef : def->renderControllers) {
             if (bindGeometry)
                 break;
-            if (rcRef.condition && !rcRef.condition->Eval(v.scope).Truthy())
+            if (rcRef.condition && !rcRef.condition->Eval(scope).Truthy())
                 continue;
-            const RenderControllerDef* rc = assets.RenderController(rcRef.id);
+            const RenderControllerDef* rc = assets.RenderController(rcRef.id, builtinPlayer);
             if (!rc || !rc->geometry)
                 continue;
-            v.scope.UseArrays(rc->arrays);
-            const Value g = rc->geometry->Eval(v.scope);
-            const auto id = def->geometries.find(AfterDot(g.isString ? g.s : "geometry.default"));
+            scope.UseArrays(rc->arrays);
+            const auto id = def->geometries.find(rc->geometry.read(scope, scratch.geometryName));
             if (id != def->geometries.end())
-                bindGeometry = assets.geometries.Find(id->second);
+                bindGeometry = assets.Geometry(id->second, builtinPlayer);
             if (bindGeometry)
                 break;
         }
-        Pose pose;
+        Pose& pose = scratch.pose;
+        pose.clear();
         host.bonePivot = [bindGeometry](const std::string& bone, int axis, double& out) {
             if (!bindGeometry || axis < 0 || axis > 2)
                 return false;
@@ -353,90 +463,78 @@ namespace perlin::entity {
             return false;
         };
         const bool classicRig = ClassicRig(e, bindGeometry);
-        const bool nativePlayer = bedrock::UsePlayerPose(classicRig, v.fp, in.bedrockAnimations);
+        const bool nativePlayer =
+            builtinPlayer || (e.isPlayer && classicRig && look == PlayerLook::BedrockPosesOnly);
+        const bool nativeElytra = nativePlayerActor && e.armor[1] == "minecraft:elytra";
+        if (!nativeElytra)
+            v.elytra = {};
+        v.spearAttachment = {};
         if (nativePlayer) {
             if (v.fp && fp) {
                 pose["rightarm"] = bedrock::FirstPersonArm(fp->attackTime, 1.0f - fp->armHeight);
             } else {
-                const bool eating = host.using_ && ui::IsFood(host.useOffhand ? e.offHand : e.mainHand);
-                pose = bedrock::PlayerPose(host, v.attackTime, e.isSelf && in.ownLeftHanded, eating);
+                const bool left = e.isSelf && in.ownLeftHanded;
+                const bool offhandSwing = e.isSelf ? in.ownAttackOffhand : v.remotePlayerSwing.offhand;
+                pose = rules.bedrockPose(host, v.attackTime, left, offhandSwing,
+                                         builtinPlayer ? &v.spearAttachment : nullptr, std::move(pose));
+                if (nativePlayerActor) {
+                    bedrock::HoldCrossbow(pose, host, left);
+                    for (const bool leftArm : {false, true}) {
+                        const bool main = leftArm == left;
+                        if (HeldUseOf(main ? e.mainHand : e.offHand) == HeldUse::Brush) {
+                            const float ticks = host.using_ && main != host.useOffhand ? host.usedTicks : -1;
+                            pose[leftArm ? "leftitem" : "rightitem"] = bedrock::BrushGrip(ticks, leftArm);
+                        }
+                    }
+                }
             }
         }
-        const bool serverPosed = RunAnimations(e, v, *def, pose, in, bindGeometry, nativePlayer);
-        if (v.fp && !serverPosed) {
-            v.scope.host = nullptr;
-            return false;
+        const bool serverPosed =
+            RunAnimations(e, v, nativePlayer && extras ? *extras : scripts, pose, bindGeometry, nativePlayer);
+        if (!serverPosed && v.traits.paddles && (rules.java || !javaLook)) {
+            for (int side = 0; side < 2; ++side) {
+                const auto angles = rules.java ? physics::java1201::PaddleAngles(e.javaRowing[side],
+                                                                                 in.partialTick, side == 1)
+                                               : BoatPaddleAngles(e, side, in.partialTick);
+                auto& paddle = pose[side == 0 ? "paddle_left" : "paddle_right"];
+                paddle.rotation.x = glm::degrees(angles[0]) + 11.25f;
+                paddle.rotation.y = glm::degrees(angles[1]) - (side == 0 ? 0.f : 180.f);
+            }
         }
-        if (PERLIN_ENV("PERLIN_POSE_DEBUG"))
-            for (const auto& [bn, xf] : pose)
-                Log("pose", "{} {} rot {},{},{} pos {},{},{}", e.type, bn, xf.rotation.x, xf.rotation.y,
-                    xf.rotation.z, xf.position.x, xf.position.y, xf.position.z);
-        bool classicPosed = false;
-        const bool javaPose =
-            !serverPosed && classicRig && !v.fp && anim::ClassicThirdPerson(in.bedrockAnimations);
+
+        if (v.fp && !serverPosed)
+            return false;
+        emotes::Pose gesture;
+        if (!v.fp && e.isPlayer && e.emote.id != emotes::Id::None && !e.dying && !e.sleeping)
+            gesture = emotes::Sample(e.emote, SimClock::Now());
+
+        v.classicLimbs.reset();
+        const bool javaPose = !serverPosed && classicRig && !v.fp && javaLook;
         if (javaPose && bindGeometry && v.swimAmount < 0.01f && v.lieAmount < 0.01f &&
             !e.Has(flag::Gliding) && !e.Has(flag::SpinAttack) && !e.sleeping && !e.dying) {
-            java::PlayerState ps;
-            ps.headYaw = math::WrapDegrees(v.headYaw - v.yaw);
-            ps.pitch = v.pitch;
-            ps.walk = v.limbSwing;
-            ps.speed = std::min(v.limbAmount, 1.0f);
-            ps.age = static_cast<float>((v.now - v.born) * 20.0);
-            ps.attack = v.attackTime;
-            ps.crouching = e.Has(flag::Sneaking) && !e.Has(flag::Riding);
-            ps.riding = e.Has(flag::Riding);
-            ps.usingItem = host.using_;
-            ps.useTicks = host.usedTicks;
-            const auto armPose = [&](const std::string& item, bool offhand) {
-                using java::ArmPose;
-                if (item.empty())
-                    return ArmPose::Empty;
-                const bool shield = item == "minecraft:shield";
-                if (shield && (host.blocking || e.Has(flag::Sneaking)))
-                    return ArmPose::Block;
-                if (offhand || !host.using_)
-                    return ArmPose::Item;
-                if (item == "minecraft:bow")
-                    return ArmPose::Bow;
-                if (item == "minecraft:crossbow")
-                    return ArmPose::CrossbowCharge;
-                if (item == "minecraft:trident")
-                    return ArmPose::Trident;
-                if (item == "minecraft:spyglass")
-                    return ArmPose::Spyglass;
-                if (item == "minecraft:goat_horn")
-                    return ArmPose::Horn;
-                if (item == "minecraft:brush")
-                    return ArmPose::Brush;
-                return ArmPose::Item;
-            };
-            const bool leftMain = e.isSelf && in.ownLeftHanded;
-            ps.mainLeft = ps.attackLeft = ps.useLeft = leftMain;
-            (leftMain ? ps.left : ps.right) = armPose(e.mainHand, false);
-            (leftMain ? ps.right : ps.left) = armPose(e.offHand, true);
-            if (e.AimingBow())
-                (leftMain ? ps.left : ps.right) = java::ArmPose::Bow;
-            const java::PlayerPose jp = java::AnimatePlayerClassic(ps);
-            v.classicLimbs = jp;
-            const attachable::BoneXform root = pose.count("root") ? pose["root"] : attachable::BoneXform{};
-            attachable::Pose posed = pose;
-            if (java::ApplyPlayerPose(jp, bindGeometry, posed)) {
-                pose = std::move(posed);
+            java::PlayerPose jp = JavaLookPose(rules, host, static_cast<float>((v.now - v.born) * 20.0),
+                                               v.attackTime, e.isSelf && in.ownLeftHanded);
+            if (gesture.weight > 0)
+                gesture.Blend(jp.rightArm.rotation, jp.leftArm.rotation, jp.head.rotation, jp.body.rotation,
+                              jp.rightLeg.rotation, jp.leftLeg.rotation, glm::radians(1.f));
+            // Only a seat moves the whole body. Packs also bend it to sneak, which the Java pose does itself.
+            const attachable::BoneXform root = e.Has(flag::Riding) ? pose["root"] : attachable::BoneXform{};
+            if (java::ApplyPlayerPose(jp, bindGeometry, pose)) {
                 pose["root"] = root;
-                if (ps.crouching)
+                if (e.Has(flag::Sneaking) && !e.Has(flag::Riding))
                     pose["root"].position.y -= 2.0f;
-                classicPosed = true;
+                v.classicLimbs = jp;
             }
         }
-        v.classicPose = classicPosed;
-        if (!classicPosed && javaPose && e.Has(flag::Riding) && v.swimAmount < 0.01f && v.lieAmount < 0.01f) {
+        if (!v.classicLimbs && javaPose && e.Has(flag::Riding) && v.swimAmount < 0.01f &&
+            v.lieAmount < 0.01f) {
 
             pose["rightleg"].rotation = {-81.0f, 18.0f, 0.0f};
             pose["leftleg"].rotation = {-81.0f, -18.0f, 0.0f};
             pose["rightarm"].rotation.x += -36.0f;
             pose["leftarm"].rotation.x += -36.0f;
         }
-        if (!classicPosed && javaPose && e.Has(flag::Sneaking) && v.swimAmount < 0.01f &&
+        if (!v.classicLimbs && javaPose && e.Has(flag::Sneaking) && v.swimAmount < 0.01f &&
             v.lieAmount < 0.01f && !e.Has(flag::Riding))
             ApplyJavaCrouch(pose, bindGeometry);
         if (e.isPlayer && e.isSelf) {
@@ -466,7 +564,9 @@ namespace perlin::entity {
             hide(64, "hat");
             hide(1, "cape");
         }
-        if (e.isPlayer) {
+        if (nativePlayerActor && in.capePhysics == 0) {
+            pose["cape"].rotation.x -= 6.0f + 126.0f * host.capeFlap;
+        } else if (e.isPlayer && in.capePhysics == 0) {
             auto& r = pose["cape"].rotation;
             float simulated = 0.0f;
             for (const float a : v.cape.pitch)
@@ -489,6 +589,16 @@ namespace perlin::entity {
             pose["shoulders"].rotation = glm::vec3(
                 0.0f, std::clamp(v.limbAmount, 0.0f, 1.0f) * turned * turned * turned * 60.0f, 0.0f);
         }
+        // Emotes pose the head on the torso, so the look animation stops aiming it apart.
+        if (!nativePlayer && gesture.weight > 0 && !gesture.wave)
+            pose["head"].entityRelativeRotation = false;
+        if (nativePlayer && gesture.weight > 0)
+            bedrock::BlendEmote(pose, gesture);
+        else if (!v.classicLimbs && gesture.weight > 0)
+            gesture.Blend(pose["rightarm"].rotation, pose["leftarm"].rotation, pose["head"].rotation,
+                          pose["body"].rotation, pose["rightleg"].rotation, pose["leftleg"].rotation);
+        if (gesture.weight > 0 && gesture.rise != 0)
+            pose["root"].position.y += gesture.weight * gesture.rise;
         if (in.modBones && !v.fp) {
             const auto found = in.modBones->find(e.isSelf ? 0 : e.runtimeId);
             if (found != in.modBones->end())
@@ -505,76 +615,83 @@ namespace perlin::entity {
                     }
                 }
         }
-        if (v.fp) {
-            static const float px =
-                PERLIN_ENV("PERLIN_FPX") ? static_cast<float>(std::atof(PERLIN_ENV("PERLIN_FPX"))) : 1.0f;
-            for (auto& [boneName, xf] : pose)
-                xf.position.x *= px;
-        }
 
-        const float scale =
-            ModelScale(e, def->scale ? static_cast<float>(def->scale->Number(v.scope)) : 1.0f);
+        const float nativeScale = nativePlayerActor ? kBedrockPlayerModelScale : 1.0f;
+        const float scale = ModelScale(
+            e, !builtinPlayer && def->scale ? static_cast<float>(def->scale->Number(scope)) : nativeScale);
         outScale = scale;
         for (int axis = 0; axis < 3; axis++) {
-            float a = def->scaleAxis[axis] ? static_cast<float>(def->scaleAxis[axis]->Number(v.scope)) : 1.0f;
+            float a = !builtinPlayer && def->scaleAxis[axis]
+                          ? static_cast<float>(def->scaleAxis[axis]->Number(scope))
+                          : 1.0f;
             if (!std::isfinite(a))
                 a = 1.0f;
             v.axisScale[axis] = std::clamp(a, -64.0f, 64.0f);
         }
 
-        const auto addLayer = [&](const std::string& controllerId, bool allowCapeOnly) {
+        attachable::WornPose armorPose;
+        const bool jointArmor = look == PlayerLook::Bedrock;
+        const bool bindArmor = itemRenderer && (e.isPlayer || jointArmor) && bindGeometry && !v.fp &&
+                               !e.spectator && std::ranges::any_of(e.armor, [](const auto& item) {
+                                   return !item.empty();
+                               });
+        struct LayerSource {
+            const ClientEntityDef& def;
+            molang::Scope& scope;
+            bool builtin;
+        };
+        const LayerSource model{*def, scope, builtinPlayer};
+        const auto addLayer = [&](const LayerSource& from, const std::string& controllerId,
+                                  bool allowCapeOnly) {
             (void)allowCapeOnly;
-            const RenderControllerDef* rc = assets.RenderController(controllerId);
+            const RenderControllerDef* rc = assets.RenderController(controllerId, from.builtin);
             if (!rc) {
                 return;
             }
-            v.scope.UseArrays(rc->arrays);
-            std::string geometryRef = "geometry.default", textureRef = "texture.default";
-            if (rc->geometry) {
-                const Value g = rc->geometry->Eval(v.scope);
-                if (g.isString)
-                    geometryRef = g.s;
-            }
-            if (!rc->textures.empty()) {
-                const Value t = rc->textures.front()->Eval(v.scope);
-                if (t.isString)
-                    textureRef = t.s;
-            }
-            std::string geoKey = AfterDot(geometryRef), texKey = AfterDot(textureRef);
-            if (controllerId == "controller.render.perlin_implicit_default") {
-                if (!def->geometries.contains(geoKey) && def->geometries.size() == 1)
-                    geoKey = def->geometries.begin()->first;
-                if (!def->textures.contains(texKey) && def->textures.size() == 1)
-                    texKey = def->textures.begin()->first;
-            }
-            const auto geoId = def->geometries.find(geoKey);
-            if (geoId == def->geometries.end())
+            from.scope.UseArrays(rc->arrays);
+            const bool implicit = controllerId == "controller.render.perlin_implicit_default";
+            const auto choose = [&](const auto& choices, const std::string& name) {
+                const auto chosen = choices.find(name);
+                return implicit && chosen == choices.end() && choices.size() == 1 ? choices.begin() : chosen;
+            };
+            static const ResourceName unnamed;
+            const auto geoId =
+                choose(from.def.geometries, rc->geometry.read(from.scope, scratch.geometryName));
+            const std::string& texture =
+                (rc->textures.empty() ? unnamed : rc->textures.front()).read(from.scope, scratch.textureName);
+            const auto textureId = choose(from.def.textures, texture);
+            const std::string& texKey = textureId == from.def.textures.end() ? texture : textureId->first;
+            if (geoId == from.def.geometries.end())
                 return;
-            std::string geometryId = geoId->second;
-            const attachable::Geometry* geometry = e.isPlayer && geoKey == "default" && playerGeometry
+            // The body and the cape are drawn already.
+            if (&from.def == extras && (geoId->first == "default" || texKey == "default" || texKey == "cape"))
+                return;
+            const attachable::Geometry* geometry = e.isPlayer && geoId->first == "default" && playerGeometry
                                                        ? playerGeometry
-                                                       : assets.geometries.Find(geometryId);
-            if (geometry)
-                geometryId = geometry->id;
+                                                       : assets.Geometry(geoId->second, from.builtin);
             if (!geometry) {
-                if (assets.Current() && !warned[geometryId]) {
-                    warned[geometryId] = true;
-                    Log("entity", "geometry {} not found for {}", geometryId, e.type);
-                }
+                if (assets.Current() && WarnOnce(geoId->second))
+                    Log("entity", "geometry {} not found for {}", geoId->second, e.type);
                 return;
             }
             bool voxelizedSkin = false;
             if (in.skins3d && classicRig && geometry == bindGeometry && e.skin && texKey == "default" &&
                 !e.skin->skinRgba.empty() && geometry && glm::distance(e.pos, in.playerPos) < 16.0) {
-                auto& voxel = voxelGeometry[e.skin->serial];
-                if (!voxel)
-                    voxel = std::make_unique<attachable::Geometry>(attachable::VoxelizeSkinLayers(
-                        *geometry, e.skin->skinRgba.data(), e.skin->skinWidth, e.skin->skinHeight));
-                geometry = voxel.get();
+                GeometryEntry<attachable::Geometry>* voxel;
+                {
+                    std::lock_guard lock(sharedMutex);
+                    voxel = &voxelGeometry[from.builtin][e.skin->serial];
+                }
+                std::call_once(voxel->ready, [&] {
+                    voxel->value = attachable::VoxelizeSkinLayers(*geometry, e.skin->skinRgba.data(),
+                                                                  e.skin->skinWidth, e.skin->skinHeight);
+                });
+                geometry = &voxel->value;
                 voxelizedSkin = true;
             }
             bool physicsCape = false;
             if (controllerId == "controller.render.player.cape" && e.isPlayer && in.capePhysics > 0) {
+                std::lock_guard lock(sharedMutex);
                 if (!capeGeometriesTried) {
                     capeGeometriesTried = true;
                     std::string capeError;
@@ -584,15 +701,14 @@ namespace perlin::entity {
                 if (const attachable::Geometry* physics = capeGeometries.Find(
                         in.capePhysics == 2 ? kCapeGeometryShoulderId : kCapeGeometryPlainId)) {
                     geometry = physics;
-                    geometryId = in.capePhysics == 2 ? kCapeGeometryShoulderId : kCapeGeometryPlainId;
                     physicsCape = true;
                 }
             }
-            attachable::Pose fittedPose;
             const attachable::Pose* layerPose = &pose;
-            if (v.classicPose && geometry != bindGeometry && ClassicRig(e, geometry)) {
+            if (v.classicLimbs && geometry != bindGeometry && ClassicRig(e, geometry)) {
+                Pose& fittedPose = scratch.fitted;
                 fittedPose = pose;
-                if (java::ApplyPlayerPose(v.classicLimbs, geometry, fittedPose)) {
+                if (java::ApplyPlayerPose(*v.classicLimbs, geometry, fittedPose)) {
                     for (const char* kept :
                          {"root", "hat", "jacket", "leftsleeve", "rightsleeve", "leftpants", "rightpants"})
                         if (const auto found = pose.find(kept); found != pose.end())
@@ -602,45 +718,59 @@ namespace perlin::entity {
             }
             // All attachment anchors and render material groups share the same
             // unmasked transforms. Hidden bones still influence their children.
-            std::vector<glm::mat4> layerWorlds;
-            attachable::ComputeBoneMatrices(*geometry, *layerPose, nullptr, nullptr, layerWorlds,
-                                            &v.boneMemo);
-            if (!allowCapeOnly && !v.hasArmR && !v.hasArmL) {
-                const glm::mat4 toJava = glm::scale(glm::mat4(1.0f), glm::vec3(16.0f, -16.0f, 16.0f));
-                glm::mat4 w;
+            const auto& layerWorlds = scratch.worlds;
+            const bool posedAlready = scratch.posed == geometry;
+            if (!posedAlready)
+                attachable::ComputeBoneMatrices(*geometry, *layerPose, nullptr, nullptr, scratch.worlds,
+                                                &v.boneMemo);
+            scratch.posed = geometry;
+            if (bindArmor && !armorPose.Ready() && geometry == bindGeometry && layerPose == &pose)
+                armorPose.Capture(*geometry, layerWorlds);
+            if (!allowCapeOnly && !posedAlready) {
                 glm::vec3 pv;
-                if (attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "rightarm", w, pv)) {
-                    v.armR = w * glm::translate(glm::mat4(1.0f), pv) * toJava;
-                    v.hasArmR = true;
+                // Item anchors come from every layer that has them; the arms from the first one.
+                if (attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "rightitem", v.itemR, pv)) {
+                    v.itemR = v.itemR * glm::translate(glm::mat4(1.0f), pv);
+                    v.hasItemR = true;
                 }
-                if (attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "leftarm", w, pv)) {
-                    v.armL = w * glm::translate(glm::mat4(1.0f), pv) * toJava;
-                    v.hasArmL = true;
+                if (attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "leftitem", v.itemL, pv)) {
+                    v.itemL = v.itemL * glm::translate(glm::mat4(1.0f), pv);
+                    v.hasItemL = true;
                 }
-                if (e.isPlayer && e.skin && e.skin->slim && anim::ClassicThirdPerson(in.bedrockAnimations)) {
-                    glm::mat4 parentWorld;
-                    glm::vec3 parentPivot;
-                    if (attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "body", parentWorld,
-                                                          parentPivot)) {
-                        const glm::mat4 toParent = glm::inverse(parentWorld);
-                        if (v.hasArmR)
-                            v.armR = parentWorld *
-                                     glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.0f, 0.0f)) * toParent *
-                                     v.armR;
-                        if (v.hasArmL)
-                            v.armL = parentWorld *
-                                     glm::translate(glm::mat4(1.0f), glm::vec3(-1.0f, 0.0f, 0.0f)) *
-                                     toParent * v.armL;
+                if (!v.hasArmR && !v.hasArmL) {
+                    const glm::mat4 toJava = glm::scale(glm::mat4(1.0f), glm::vec3(16.0f, -16.0f, 16.0f));
+                    glm::mat4 w;
+                    if (attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "rightarm", w, pv)) {
+                        v.armR = w * glm::translate(glm::mat4(1.0f), pv) * toJava;
+                        v.hasArmR = true;
+                    }
+                    if (attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "leftarm", w, pv)) {
+                        v.armL = w * glm::translate(glm::mat4(1.0f), pv) * toJava;
+                        v.hasArmL = true;
+                    }
+                    if (e.isPlayer && e.skin && e.skin->slim && javaLook) {
+                        glm::mat4 parentWorld;
+                        glm::vec3 parentPivot;
+                        if (attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "body", parentWorld,
+                                                              parentPivot)) {
+                            const glm::mat4 toParent = glm::inverse(parentWorld);
+                            if (v.hasArmR)
+                                v.armR = parentWorld *
+                                         glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.0f, 0.0f)) *
+                                         toParent * v.armR;
+                            if (v.hasArmL)
+                                v.armL = parentWorld *
+                                         glm::translate(glm::mat4(1.0f), glm::vec3(-1.0f, 0.0f, 0.0f)) *
+                                         toParent * v.armL;
+                        }
+                    }
+                    if (nativePlayerActor && !v.fp) {
+                        v.hasHeadItem =
+                            attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "head", v.headItem, pv);
+                        if (v.hasHeadItem)
+                            v.headItem = v.headItem * glm::translate(glm::mat4(1.0f), pv);
                     }
                 }
-                v.hasItemR =
-                    attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "rightitem", v.itemR, pv);
-                if (v.hasItemR)
-                    v.itemR = v.itemR * glm::translate(glm::mat4(1.0f), pv);
-                v.hasItemL =
-                    attachable::BoneWorldFromMatrices(*geometry, layerWorlds, "leftitem", v.itemL, pv);
-                if (v.hasItemL)
-                    v.itemL = v.itemL * glm::translate(glm::mat4(1.0f), pv);
             }
             Layer layer;
             if (e.isPlayer && e.skin && (texKey == "default" || texKey == "cape")) {
@@ -648,87 +778,84 @@ namespace perlin::entity {
                     return;
                 layer.texture = texKey == "cape" ? (physicsCape ? "#cape" : "#capemodel") : "#skin";
             } else {
-                const auto tp = def->textures.find(texKey);
-                if (tp == def->textures.end())
+                if (textureId == from.def.textures.end())
                     return;
-                layer.texture = tp->second;
+                layer.texture = textureId->second;
             }
-            std::vector<std::pair<std::string, bool>> explicitVisibility;
-            bool defaultVisible = true;
-            std::vector<std::pair<std::string, bool>> rules;
-            rules.reserve(rc->parts.size());
+            auto& rules = scratch.visibility;
+            rules.clear();
             for (const auto& part : rc->parts)
-                rules.emplace_back(part.pattern, part.visible ? part.visible->Eval(v.scope).Truthy() : true);
-            (void)explicitVisibility;
-            (void)defaultVisible;
+                rules.emplace_back(part.pattern,
+                                   part.visible ? part.visible->Eval(from.scope).Truthy() : true);
             const auto worn = [&](int slot) {
                 return !e.armor[slot].empty() && e.armor[slot] != "minecraft:air";
             };
             const bool maskSkin = voxelizedSkin && !v.fp && !e.spectator;
-            const attachable::BoneFilter filter =
-                rules.empty() && !maskSkin && !v.fp
-                    ? attachable::BoneFilter()
-                    : attachable::BoneFilter([&](const std::string& bone) {
-                          if (v.fp && bone != "rightarm" && bone != "rightsleeve" &&
-                              bone != "rightarmclothing" &&
-                              (e.mainHand.empty() ||
-                               (bone != "leftarm" && bone != "leftsleeve" && bone != "leftarmclothing")))
-                              return false;
-                          if (maskSkin && policy::ArmorCoversSkinLayer(
-                                              bone, worn(0), worn(1) && e.armor[1] != "minecraft:elytra",
-                                              worn(2), worn(3)))
-                              return false;
-                          bool visible = true;
-                          for (const auto& [pattern, on] : rules)
-                              if (policy::BoneMatches(pattern, bone))
-                                  visible = on;
-                          return visible;
-                      });
-            std::vector<std::pair<std::string, std::string>> materialRules;
-            for (const auto& r : rc->materials) {
-                if (!r.value)
-                    continue;
-                const Value mv = r.value->Eval(v.scope);
-                materialRules.emplace_back(r.pattern, str::Lower(AfterDot(mv.isString ? mv.s : "default")));
-            }
+            const bool everyBone = rules.empty() && !maskSkin && !v.fp;
+            const auto shown = [&](const std::string& bone) {
+                if (v.fp && bone != "rightarm" && bone != "rightsleeve" && bone != "rightarmclothing" &&
+                    (e.mainHand.empty() ||
+                     (bone != "leftarm" && bone != "leftsleeve" && bone != "leftarmclothing")))
+                    return false;
+                if (maskSkin &&
+                    policy::ArmorCoversSkinLayer(bone, worn(0), worn(1) && e.armor[1] != "minecraft:elytra",
+                                                 worn(2), worn(3)))
+                    return false;
+                bool visible = true;
+                for (const auto& [pattern, on] : rules)
+                    if (policy::BoneMatches(pattern, bone))
+                        visible = on;
+                return visible;
+            };
+            auto& materialRules = scratch.materialRules;
+            materialRules.clear();
+            scratch.materialNames.resize(std::max(scratch.materialNames.size(), rc->materials.size()));
+            for (size_t i = 0; i < rc->materials.size(); ++i)
+                if (const auto& [pattern, value] = rc->materials[i]; value)
+                    materialRules.emplace_back(pattern, value.read(from.scope, scratch.materialNames[i]));
             const auto materialOf = [&](const std::string& bone) {
-                std::string key = "default";
+                std::string_view key = "default";
                 for (const auto& [pattern, material] : materialRules)
                     if (policy::BoneMatches(pattern, bone))
                         key = material;
                 return key;
             };
-            std::vector<std::string> groups;
+            auto& groups = scratch.materials;
+            groups.clear();
             if (materialRules.empty())
                 groups.push_back("default");
+            // Last match wins. Evaluate every expression above even for a final wildcard.
+            else if (!geometry->bones.empty() && materialRules.back().first == "*")
+                groups.push_back(materialRules.back().second);
             else
                 for (const auto& bone : geometry->bones) {
-                    const std::string key = materialOf(bone.name);
+                    const auto key = materialOf(bone.name);
                     if (std::ranges::find(groups, key) == groups.end())
                         groups.push_back(key);
                 }
             if (rc->hasColor) {
                 for (int i = 0; i < 4; i++) {
-                    v.scope.thisValue = 1.0f;
-                    layer.tint[i] = rc->color[i] ? static_cast<float>(rc->color[i]->Number(v.scope)) : 1.0f;
+                    from.scope.thisValue = 1.0f;
+                    layer.tint[i] =
+                        rc->color[i] ? static_cast<float>(rc->color[i]->Number(from.scope)) : 1.0f;
                 }
             }
             layer.translucent = rc->translucent;
             layer.ignoreLighting = rc->ignoreLighting;
             layer.lightMultiplier = rc->lightMultiplierExpr
-                                        ? static_cast<float>(rc->lightMultiplierExpr->Number(v.scope))
+                                        ? static_cast<float>(rc->lightMultiplierExpr->Number(from.scope))
                                         : rc->lightMultiplier;
             const auto rgba = [&](const ExprPtr* exprs, float* out, float fallback) {
                 for (int i = 0; i < 4; i++) {
-                    v.scope.thisValue = fallback;
-                    out[i] = exprs[i] ? static_cast<float>(exprs[i]->Number(v.scope)) : fallback;
+                    from.scope.thisValue = fallback;
+                    out[i] = exprs[i] ? static_cast<float>(exprs[i]->Number(from.scope)) : fallback;
                 }
             };
             if (rc->hasOverlay) {
                 rgba(rc->overlay, layer.overlay, 0.0f);
                 layer.hasOverlay = true;
             }
-            if (rc->hasHurtColor)
+            if (!in.bedrockAnimations && rc->hasHurtColor)
                 rgba(rc->hurtColor, layer.hurtColor, 0.0f);
             if (rc->hasFireColor) {
                 rgba(rc->fireColor, layer.fireColor, 0.0f);
@@ -737,69 +864,108 @@ namespace perlin::entity {
             if (rc->hasUvAnim) {
                 for (int i = 0; i < 2; i++) {
                     layer.uvOffset[i] =
-                        rc->uvOffset[i] ? static_cast<float>(rc->uvOffset[i]->Number(v.scope)) : 0.0f;
+                        rc->uvOffset[i] ? static_cast<float>(rc->uvOffset[i]->Number(from.scope)) : 0.0f;
                     layer.uvScale[i] =
-                        rc->uvScale[i] ? static_cast<float>(rc->uvScale[i]->Number(v.scope)) : 1.0f;
+                        rc->uvScale[i] ? static_cast<float>(rc->uvScale[i]->Number(from.scope)) : 1.0f;
                 }
                 layer.uvAnim = true;
             }
-            for (const std::string& group : groups) {
-                const bool single = groups.size() == 1;
-                const attachable::BoneFilter groupFilter =
-                    single ? filter : attachable::BoneFilter([&](const std::string& bone) {
-                        return materialOf(bone) == group && (!filter || filter(bone));
-                    });
-                // A single group can take ownership. Multiple groups mask
-                // independent copies, never the shared unmasked skeleton.
-                std::vector<glm::mat4> bones = single ? std::move(layerWorlds) : layerWorlds;
-                if (!attachable::MaskSkinBones(*geometry, groupFilter, bones))
+            const bool single = groups.size() == 1;
+            for (const std::string_view group : groups) {
+                const auto shownInGroup = [&](const std::string& bone) {
+                    return materialOf(bone) == group && (everyBone || shown(bone));
+                };
+                const attachable::BoneFilter filter = !single
+                                                          ? attachable::BoneFilter(std::cref(shownInGroup))
+                                                      : everyBone ? attachable::BoneFilter()
+                                                                  : attachable::BoneFilter(std::cref(shown));
+                // Every group masks a copy, never the shared unmasked skeleton.
+                std::vector<glm::mat4> bones = layerWorlds;
+                if (!attachable::MaskSkinBones(*geometry, filter, bones))
                     continue;
-                std::shared_ptr<SkinCache> skin = SkinFor(*geometry, true);
+                std::shared_ptr<SkinCache> skin = SkinFor(*geometry, in.bedrockStyle);
                 if (skin->vertices.empty())
                     continue;
-                static const bool debug = PERLIN_ENV("PERLIN_ENTITY_DEBUG") != nullptr;
-                if (debug && !warned["dbg:" + e.type + controllerId + group]) {
-                    warned["dbg:" + e.type + controllerId + group] = true;
-                    Log("entity", "{} controller {} geometry {} texture {} material {} quads {} (bones {})",
-                        e.type, controllerId, geometryId, layer.texture, group, skin->vertices.size() / 4,
-                        geometry->bones.size());
-                }
-                Layer copy = layer;
-                const auto named = def->materials.find(group);
-                copy.material =
-                    assets.materialLibrary.Find(named != def->materials.end() ? named->second : group);
+                Layer& copy = layers.emplace_back(single ? std::move(layer) : layer);
+                const auto named = from.def.materials.find(group);
+                copy.material = assets.Material(
+                    named != from.def.materials.end() ? named->second : std::string(group), from.builtin);
                 if (copy.material.colorMask)
                     copy.maskRgb = DyeColorRgb(e.color);
                 copy.skin = std::move(skin);
                 copy.bones = std::move(bones);
-                layers.push_back(std::move(copy));
             }
         };
 
-        std::unordered_set<std::string> activeControllers;
+        auto& activeControllers = scratch.controllers;
+        activeControllers.clear();
+        scratch.posed = nullptr;
         for (const auto& rcRef : def->renderControllers) {
-            if (rcRef.condition && !rcRef.condition->Eval(v.scope).Truthy())
+            if (rcRef.condition && !rcRef.condition->Eval(scope).Truthy())
                 continue;
-            if (activeControllers.insert(rcRef.id).second)
-                addLayer(rcRef.id, false);
+            if (std::ranges::contains(activeControllers, rcRef.id))
+                continue;
+            activeControllers.push_back(rcRef.id);
+            addLayer(model, rcRef.id, false);
+        }
+        // The body stays the game's own, and packs still add their parts to it.
+        if (builtinPlayer && extras)
+            for (const auto& added : extras->renderControllers)
+                if (!added.condition || added.condition->Eval(v.scope).Truthy())
+                    addLayer({*extras, v.scope, false}, added.id, false);
+        // A Persona face has independent UVs and bones but follows the body's pose and visibility.
+        if (library && e.skin->face && !v.fp && std::ranges::any_of(layers, [](const Layer& layer) {
+                return layer.texture == "#skin";
+            })) {
+            const auto& face = *e.skin->face;
+            const auto* geometry = library->value.Find(face.geometry);
+            if (geometry && geometry != playerGeometry) {
+                Layer layer;
+                layer.texture = "#persona_face";
+                layer.material =
+                    assets.Material(e.spectator ? "entity_alphablend" : "entity_alphatest", builtinPlayer);
+                attachable::ComputeBoneMatrices(*geometry, pose, nullptr, nullptr, layer.bones, &v.boneMemo);
+                const auto visible = [&](const std::string& bone) {
+                    return !e.spectator || bone == "head" || bone == "hat";
+                };
+                if (attachable::MaskSkinBones(*geometry, visible, layer.bones)) {
+                    layer.skin = SkinFor(*geometry, in.bedrockStyle);
+                    if (face.frames > 1) {
+                        layer.uvAnim = true;
+                        layer.uvOffset[1] = v.personaAnimation.Offset(face, e.runtimeId, host.life);
+                    }
+                    if (!layer.skin->vertices.empty())
+                        layers.push_back(std::move(layer));
+                }
+            }
         }
         if ((!e.javaSkinParts || (*e.javaSkinParts & 1)) &&
-            !activeControllers.contains("controller.render.player.cape") && e.isPlayer && !e.spectator &&
-            e.skin && e.skin->capeWidth > 0 && !e.Has(flag::Invisible) && !v.fp &&
+            !std::ranges::contains(activeControllers, "controller.render.player.cape"sv) && e.isPlayer &&
+            !e.spectator && e.skin && e.skin->capeWidth > 0 && !e.Has(flag::Invisible) && !v.fp &&
             e.armor[1] != "minecraft:elytra" && (!e.isSelf || in.ownParts.cape))
-            addLayer("controller.render.player.cape", true);
+            addLayer(model, "controller.render.player.cape", true);
         if (itemRenderer && e.isPlayer && !e.spectator && !v.fp) {
             const bool swapHands = e.isSelf && in.ownLeftHanded;
-            const auto bind = [&](const std::string& name, const glm::mat4& boneWorld, bool left) {
-                if (name.empty())
+            const HeldItemView items{e, swapHands};
+            const auto bind = [&](const std::string& name, const std::string& headTexture,
+                                  const glm::mat4& wrist, bool left) {
+                if (name.empty() || !headTexture.empty())
                     return;
-                if (classicRig && name.starts_with("minecraft:"))
-                    return;
-                if (anim::ClassicThirdPerson(in.bedrockAnimations) &&
-                    (name == "minecraft:bow"sv || name == "minecraft:crossbow"sv))
+                // A pack can bring its own model for an item of the game that needs no pose of its own.
+                const HeldUse use = HeldUseOf(name);
+                const bool fromPack = use == HeldUse::None && [&] {
+                    std::lock_guard lock(itemMutex);
+                    return itemRenderer->HasPackModel(name);
+                }();
+                if ((javaLook && (use == HeldUse::Bow || use == HeldUse::Crossbow)) ||
+                    (!fromPack && ((nativePlayerActor && bedrock::DrawnFromHand(name)) ||
+                                   (classicRig && name.starts_with("minecraft:")))))
                     return;
                 attachable::Frame frame;
                 attachable::ItemState item;
+                const auto resources = assets.Resources();
+                item.owner = &e;
+                item.resources = &resources;
                 item.identifier = name;
                 item.mainHand = left == swapHands;
                 item.firstPerson = false;
@@ -809,19 +975,29 @@ namespace perlin::entity {
                 item.usedTicks = host.usedTicks;
                 item.maxUseTicks = host.maxUseTicks;
                 item.blocking = host.blocking;
+                item.pose = builtinPlayer ? attachable::ItemPose::Native : attachable::ItemPose::Pack;
                 item.mainHandItem = e.mainHand;
                 item.offHandItem = e.offHand;
-                if (!itemRenderer->PlayerAttachable(item, v.heldAnimation[left], frame))
-                    return;
-                for (const attachable::Part& part : frame.parts) {
+                {
+                    std::lock_guard lock(itemMutex);
+                    if (!itemRenderer->PlayerAttachable(item, v.heldAnimation[left], frame))
+                        return;
+                }
+                const glm::mat4 boneWorld =
+                    nativePlayerActor && item.mainHand && name == "minecraft:heavy_core"
+                        ? wrist * bedrock::HeavyCoreAttachmentTransform(left)
+                        : wrist;
+                for (attachable::Part& part : frame.parts) {
                     Layer layer;
-                    layer.texture = part.texture;
+                    for (int channel = 0; channel < 4; ++channel)
+                        layer.tint[channel] = part.tint[channel];
                     const glm::mat4 bone =
-                        part.texture.starts_with("textures/entity/")
+                        part.bound || part.texture.starts_with("textures/entity/")
                             ? boneWorld * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, kAttachDrop, 0.0f))
                             : boneWorld;
-                    layer.material = assets.materialLibrary.Find("entity_alphatest");
-                    layer.quads = part.quads;
+                    layer.material = assets.Material("entity_alphatest", builtinPlayer);
+                    layer.texture = std::move(part.texture);
+                    layer.quads = std::move(part.quads);
                     for (attachable::Quad& q : layer.quads) {
                         for (glm::vec3& p : q.p)
                             p = glm::vec3(bone * glm::vec4(p, 1.0f));
@@ -834,83 +1010,110 @@ namespace perlin::entity {
             };
             v.attachedItem[0] = v.attachedItem[1] = false;
             if (v.hasItemR)
-                bind(swapHands ? e.offHand : e.mainHand, v.itemR, false);
+                bind(items.RightName(), items.RightHeadTexture(), v.itemR, false);
             if (v.hasItemL)
-                bind(swapHands ? e.mainHand : e.offHand, v.itemL, true);
+                bind(items.LeftName(), items.LeftHeadTexture(), v.itemL, true);
             for (int hand = 0; hand < 2; ++hand)
                 if (!v.attachedItem[hand])
                     v.heldAnimation[hand].reset();
         }
         if (itemRenderer && !layers.empty() && !v.fp && !e.spectator) {
             static const int kOrder[4] = {0, 1, 2, 3};
-            attachable::BoneWorlds wornBones;
             for (int slot : kOrder) {
                 const std::string& item = e.armor[slot];
                 if (item.empty())
                     continue;
-                std::string geometryId, texture;
-                bool found = false;
-                if (e.isPlayer)
-                    found = itemRenderer->ArmorAttachable(item + ".player", geometryId, texture);
-                if (!found)
-                    found = itemRenderer->ArmorAttachable(item, geometryId, texture);
-                if (PERLIN_ENV("PERLIN_ARMOR_DEBUG"))
-                    Log("armor", "{} found={} geo={} tex={}", item, found, geometryId, texture);
+                // Armour resolution depends only on the item, the rig and the loaded
+                // packs; remember it per view instead of asking the attachables each frame.
+                auto& memo = v.armorMemo[slot];
+                const uint64_t generation = assets.Revision() ^ (uint64_t(uiAssets.Generation()) << 32);
+                if (memo.item != item || memo.builtinPlayer != builtinPlayer || memo.isPlayer != e.isPlayer ||
+                    memo.generation != generation || !memo.valid) {
+                    memo.item = item;
+                    memo.builtinPlayer = builtinPlayer;
+                    memo.isPlayer = e.isPlayer;
+                    memo.generation = generation;
+                    memo.geometryId.clear();
+                    memo.texture.clear();
+                    std::lock_guard lock(itemMutex);
+                    const auto lookupArmor = [&](bool vanillaOnly) {
+                        return (e.isPlayer && itemRenderer->ArmorAttachable(item + ".player", memo.geometryId,
+                                                                            memo.texture, vanillaOnly)) ||
+                               itemRenderer->ArmorAttachable(item, memo.geometryId, memo.texture,
+                                                             vanillaOnly);
+                    };
+                    memo.native = builtinPlayer && item.starts_with("minecraft:") && lookupArmor(true);
+                    memo.found = memo.native || lookupArmor(false);
+                    memo.valid = true;
+                }
+                const bool nativeArmor = memo.native;
+                const bool found = memo.found;
                 if (!found)
                     continue;
-                const attachable::Geometry* geometry = assets.geometries.Find(geometryId);
-                if (!geometry && playerGeometryLibrary)
-                    geometry = playerGeometryLibrary->Find(geometryId);
+                std::optional<policy::BabyArmor> baby;
+                if (jointArmor && !e.isPlayer && e.Has(flag::Baby) &&
+                    memo.geometryId.starts_with("geometry.humanoid.armor.") &&
+                    scope.NumberVariable("use_dedicated_baby_armor") != 0)
+                    baby = policy::BabyArmorFor(slot, memo.texture);
+                const std::string& geometryId = baby ? baby->geometry : memo.geometryId;
+                const std::string& texture = baby ? baby->texture : memo.texture;
+                const attachable::Geometry* geometry = assets.Geometry(geometryId, nativeArmor);
+                if (!geometry && !nativeArmor && library)
+                    geometry = library->value.Find(geometryId);
                 if (!geometry) {
-                    if (!warned["armor:" + geometryId]) {
-                        warned["armor:" + geometryId] = true;
+                    if (WarnOnce("armor:" + geometryId))
                         Log("entity", "armour geometry {} not found", geometryId);
-                    }
                     continue;
                 }
-                attachable::Pose elytraPose;
+                if (bindArmor)
+                    armorPose.Ensure(*bindGeometry, pose);
                 const attachable::Pose* meshPose = &pose;
+                const glm::mat4* elytraRoot = nullptr;
+                using Fit = attachable::WornPose::Fit;
+                Fit fit = jointArmor && bindArmor ? Fit::Joints : Fit::Bones;
+                if (fit == Fit::Joints) {
+                    Pose& armorOffsets = scratch.offsets;
+                    armorOffsets.clear();
+                    if (e.isPlayer && playerGeometry)
+                        for (const auto& shift : policy::armorLocators)
+                            if (shift.slot == slot)
+                                if (const auto at = playerGeometry->locators.find(shift.name);
+                                    at != playerGeometry->locators.end())
+                                    armorOffsets[shift.bone].position = at->second;
+                    meshPose = &armorOffsets;
+                }
                 if (item == "minecraft:elytra") {
-                    elytraPose = pose;
-                    elytraPose["body"].scale *= 1.067f;
-                    glm::vec3 pl{4.5f, 4.0f, -2.0f}, rl{15.0f, 0.0f, -13.0f};
-                    if (e.Has(flag::Gliding)) {
-                        float ratio = 1.0f;
-                        const float vy = v.verticalSpeed;
-                        const float len = std::sqrt(v.groundSpeed * v.groundSpeed + vy * vy);
-                        if (vy < 0.0f && len > 1e-4f)
-                            ratio = 1.0f - std::pow(std::min(1.0f, -vy / len), 1.5f);
-                        pl = {2.0f, 2.0f, -2.0f};
-                        rl = {15.0f + 5.0f * ratio, 0.0f, -15.0f - 75.0f * ratio};
-                    } else if (e.Has(flag::Swimming)) {
-                        pl = {5.0f, 2.0f, -2.0f};
-                        rl = {v.swimAmount * 15.0f, 0.0f, -15.0f};
-                    } else if (e.Has(flag::Sneaking)) {
-                        pl = {2.0f, 3.0f, -2.0f};
-                        rl = {20.0f, -15.0f, -45.0f};
+                    fit = Fit::None;
+                    Pose& elytraPose = scratch.wings;
+                    elytraPose.clear();
+                    attachable::BoneXform wing;
+                    if (nativeElytra) {
+                        elytraRoot = bindArmor ? armorPose.Find("body") : nullptr;
+                        if (!elytraRoot)
+                            elytraPose = pose;
+                        wing = v.elytra.Sample(host,
+                                               {glm::length(glm::vec2(v.glideVelocity.x, v.glideVelocity.z)),
+                                                v.glideVelocity.y});
+                    } else {
+                        using enum bedrock::ElytraMode;
+                        const auto mode = e.Has(flag::Gliding)    ? Gliding
+                                          : e.Has(flag::Swimming) ? Swimming
+                                          : e.Has(flag::Sneaking) ? Sneaking
+                                                                  : Resting;
+                        elytraPose = pose;
+                        wing = bedrock::ElytraWingPose(mode, {v.groundSpeed, v.verticalSpeed}, v.swimAmount);
                     }
-                    const glm::vec3 pr{-pl.x, pl.y, pl.z};
-                    const glm::vec3 rr{rl.x, -rl.y, -rl.z};
-                    elytraPose["left_wing"] = {pl, rl, glm::vec3(1.0f, 1.0f, 2.0f)};
-                    elytraPose["right_wing"] = {pr, rr, glm::vec3(1.0f, 1.0f, 2.0f)};
+                    elytraPose["body"].scale *= 1.067f;
+                    elytraPose["left_wing"] = wing;
+                    wing.position.x = -wing.position.x;
+                    wing.rotation.y = -wing.rotation.y;
+                    wing.rotation.z = -wing.rotation.z;
+                    elytraPose["right_wing"] = wing;
                     meshPose = &elytraPose;
                 }
-                glm::mat4 rootWorld(1.0f);
-                glm::vec3 rootPivot(0.0f);
-                bool haveRoot = false;
-                if (bindGeometry && e.isPlayer)
-                    haveRoot = attachable::BoneWorld(*bindGeometry, pose, "root", rootWorld, rootPivot);
-                if (bindGeometry && e.isPlayer && wornBones.empty())
-                    attachable::ComputeBoneWorlds(*bindGeometry, pose, wornBones);
-                const bool attach = !wornBones.empty() && item != "minecraft:elytra";
                 std::vector<glm::mat4> bones;
-                const size_t shownBones = attachable::SkinBones(
-                    *geometry, *meshPose, attachable::BoneFilter(), haveRoot ? &rootWorld : nullptr,
-                    attach ? &wornBones : nullptr, bones);
-                std::shared_ptr<SkinCache> skin = SkinFor(*geometry, true);
-                if (PERLIN_ENV("PERLIN_ARMOR_DEBUG"))
-                    Log("armor", "  quads={} bones={} shown={}", skin->vertices.size() / 4,
-                        geometry->bones.size(), shownBones);
+                const size_t shownBones = armorPose.Skin(*geometry, *meshPose, fit, bones, elytraRoot);
+                std::shared_ptr<SkinCache> skin = SkinFor(*geometry, in.bedrockStyle);
                 if (!shownBones || skin->vertices.empty())
                     continue;
                 Layer layer;
@@ -918,7 +1121,7 @@ namespace perlin::entity {
                 layer.texture = (item == "minecraft:elytra" && e.isPlayer && e.skin && e.skin->capeWidth > 0)
                                     ? std::string("#cape")
                                     : texture;
-                layer.material = assets.materialLibrary.Find("entity_alphatest");
+                layer.material = assets.Material("entity_alphatest", nativeArmor);
                 // Leather armour textures are grey and coloured by the dye, as Bedrock's
                 // entity_alphatest_change_color does; undyed leather is the default brown (#A06540).
                 if (const std::string_view bare = std::string_view(item).substr(item.find(':') + 1);
@@ -930,10 +1133,18 @@ namespace perlin::entity {
                 layer.skin = std::move(skin);
                 layer.bones = std::move(bones);
                 layer.body = false;
+                layer.armor = true;
                 layers.push_back(std::move(layer));
             }
         }
-        v.scope.host = nullptr;
+        if (nativePlayerActor && !v.fp && !e.spectator && !shadowOnlyPass && e.Has(flag::SpinAttack)) {
+            Layer layer;
+            layer.texture = "textures/entity/trident_riptide";
+            static const auto material = MaterialLibrary::Builtin("entity_alphatest");
+            layer.material = material;
+            layer.quads = bedrock::RiptideEffect((v.now - v.born) * 20.0);
+            layers.push_back(std::move(layer));
+        }
         return !layers.empty();
     }
 

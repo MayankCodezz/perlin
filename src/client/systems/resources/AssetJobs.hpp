@@ -1,5 +1,5 @@
 #pragma once
-#include "network/FastDownload.hpp"
+#include "network/http/FastDownload.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -15,6 +15,12 @@ namespace perlin::assets {
     };
 
     inline Job& Samples() {
+        static Job job;
+        return job;
+    }
+
+    // Refreshes use a separate job so an existing cache remains usable during gameplay.
+    inline Job& SamplesRefresh() {
         static Job job;
         return job;
     }

@@ -1,15 +1,16 @@
 #include "client/services/account/JavaLogin.hpp"
 #include "network/java/JavaProtocol.hpp"
 #include "network/java/JavaOAuth.hpp"
-#include "network/Http.hpp"
-#include "network/TokenStore.hpp"
+#include "network/http/Http.hpp"
+#include "network/xbox/TokenStore.hpp"
 #include "util/JsonValue.hpp"
 #include <chrono>
 #include <thread>
-#include <filesystem>
 #include <cctype>
 
 namespace {
+    // Mojang keeps a session for a day and refuses accounts that sign in for every join.
+    constexpr const char* kSession = "https://api.minecraftservices.com/";
     using perlin::json::Value;
     using perlin::http::Response;
     std::string Get(const Value& v, std::string_view k) {
@@ -18,9 +19,9 @@ namespace {
     }
     int Number(const Value& v, std::string_view k, int d) {
         auto* p = v.Find(k);
-        if (!p || !p->IsNumber() || p->number < 0 || p->number > 86400)
+        if (!p || !p->IsNumber() || p->NumberOr() < 0 || p->NumberOr() > 86400)
             return d;
-        return static_cast<int>(p->number);
+        return static_cast<int>(p->NumberOr());
     }
     bool Parse(const Response& r, Value& out) {
         std::string why;
@@ -45,6 +46,8 @@ namespace {
         if (r.status >= 200 && r.status < 300)
             return true;
         e = std::string(stage) + " failed (HTTP " + std::to_string(r.status) + ")";
+        if (r.status == 429)
+            e += ". There were too many sign-ins in a short time. Wait a few minutes, then try again.";
         if (r.status == 403 && std::string_view(stage) == "Minecraft login")
             e +=
                 ". Microsoft rejected this application for Minecraft services. Microsoft must authorize the Java sign-in application before login can succeed.";
@@ -65,9 +68,6 @@ namespace perlin::java {
     }
 }
 namespace perlin::services {
-    bool JavaLogin::IsPath(const std::string& path) {
-        return std::filesystem::path(path).filename().string().starts_with("java-auth-");
-    }
     bool JavaLogin::HasSavedLogin() const {
         const auto saved = auth::TokenStore::Open(path)->Refresh();
         return !saved->data.refreshToken.empty() && saved->data.oauthClientId == java::kJavaAppId;
@@ -93,10 +93,19 @@ namespace perlin::services {
         return DeviceLogin(prompt, error);
     }
     bool JavaLogin::SignInSaved(std::string& error) {
-        const auto saved = auth::TokenStore::Open(path)->Refresh();
+        const auto store = auth::TokenStore::Open(path);
+        const auto saved = store->Refresh();
         if (saved->data.refreshToken.empty() || saved->data.oauthClientId != java::kJavaAppId) {
             error = "Sign in again to update your saved Java login.";
             return false;
+        }
+        const auto session = saved->data.xsts.find(kSession);
+        if (session != saved->data.xsts.end() &&
+            session->second.notAfter - auth::policy::kMarginSec > store->ServerNow()) {
+            const auto resumed = LoadProfile(session->second, error);
+            if (resumed != ProfileResult::SignInAgain)
+                return resumed == ProfileResult::Loaded;
+            error.clear();
         }
         const auto& refresh = saved->data.refreshToken;
         auto r = OAuth(java::OAuthClient::Refresh(refresh));
@@ -228,8 +237,9 @@ namespace perlin::services {
             return fail("Xbox XSTS authorization");
         auto claims = y.Find("DisplayClaims");
         auto users = claims ? claims->Find("xui") : nullptr;
-        std::string uhs =
-            users && users->IsArray() && !users->array.empty() ? Get(users->array[0], "uhs") : "";
+        std::string uhs = users && users->IsArray() && !users->ArrayOrEmpty().empty()
+                              ? Get(users->ArrayOrEmpty()[0], "uhs")
+                              : "";
         if (uhs.empty() || Get(y, "Token").empty())
             return fail("Xbox XSTS authorization");
         if (cancelled) {
@@ -243,9 +253,10 @@ namespace perlin::services {
             return false;
         if (!Parse(login, z) || Get(z, "access_token").empty())
             return fail("Minecraft login");
-        java::Profile p;
-        p.accessToken = Get(z, "access_token");
-        std::map<std::string, std::string> headers{{"Authorization", "Bearer " + p.accessToken}};
+        const auto store = auth::TokenStore::Open(path);
+        auth::Token session{.token = Get(z, "access_token")};
+        session.notAfter = store->ServerNow() + Number(z, "expires_in", 0);
+        const std::map<std::string, std::string> headers{{"Authorization", "Bearer " + session.token}};
         auto ent = http::Request("api.minecraftservices.com", 443, true, "GET", "/entitlements/mcstore", {},
                                  {}, headers);
         Value entitlements;
@@ -256,7 +267,7 @@ namespace perlin::services {
         auto items = entitlements.Find("items");
         bool owned = false;
         if (items && items->IsArray())
-            for (auto& item : items->array) {
+            for (auto& item : items->ArrayOrEmpty()) {
                 auto name = Get(item, "name");
                 owned |= name == "game_minecraft" || name == "product_minecraft";
             }
@@ -264,11 +275,36 @@ namespace perlin::services {
             error = "No Minecraft Java Edition entitlement was returned for this account.";
             return false;
         }
-        auto prof = http::Request("api.minecraftservices.com", 443, true, "GET", "/minecraft/profile", {}, {},
-                                  headers);
+        store->Publish([&](auth::State& state) {
+            state.data.xsts[kSession] = session;
+        });
+        return LoadProfile(session, error) == ProfileResult::Loaded;
+    }
+    JavaLogin::ProfileResult JavaLogin::LoadProfile(const auth::Token& session, std::string& error) {
+        const auto fail = [&](const char* stage) {
+            error = std::string(stage) + ": invalid or incomplete response";
+            return ProfileResult::Failed;
+        };
+        java::Profile p;
+        p.accessToken = session.token;
+        const auto prof = http::Request("api.minecraftservices.com", 443, true, "GET", "/minecraft/profile",
+                                        {}, {}, {{"Authorization", "Bearer " + session.token}});
         Value pr;
-        if (!Status(prof, "Minecraft Java profile", error))
-            return false;
+        if (!Status(prof, "Minecraft Java profile", error)) {
+            if (prof.status == 401)
+                return ProfileResult::SignInAgain;
+            // The session is still good. Only the skin and the capes are not known this time.
+            if (session.gtg.empty() || session.xid.empty())
+                return ProfileResult::Failed;
+            error.clear();
+            p.name = session.gtg;
+            p.uuid = session.xid;
+            p.textures.slim = java::DefaultSlim(p.uuid);
+            std::lock_guard lock(mutex);
+            capes.clear();
+            profile = std::move(p);
+            return ProfileResult::Loaded;
+        }
         if (!Parse(prof, pr))
             return fail("Minecraft Java profile");
         p.name = Get(pr, "name");
@@ -279,7 +315,7 @@ namespace perlin::services {
             return fail("Minecraft Java profile");
         p.textures.slim = java::DefaultSlim(p.uuid);
         if (const auto* skins = pr.Find("skins"); skins && skins->IsArray())
-            for (const auto& skin : skins->array) {
+            for (const auto& skin : skins->ArrayOrEmpty()) {
                 if (Get(skin, "state") != "ACTIVE")
                     continue;
                 p.textures.skin = java::TexturePath(Get(skin, "url"));
@@ -287,20 +323,25 @@ namespace perlin::services {
                     p.textures.slim = Get(skin, "variant") == "SLIM";
                 break;
             }
-        if (const auto* capes = pr.Find("capes"); capes && capes->IsArray())
-            for (const auto& cape : capes->array) {
-                if (Get(cape, "state") == "ACTIVE") {
-                    p.textures.cape = java::TexturePath(Get(cape, "url"));
-                    break;
-                }
+        auto ownedCapes = java::ProfileCapes(pr);
+        for (const auto& cape : ownedCapes)
+            if (cape.active) {
+                p.textures.cape = cape.texture;
+                break;
             }
         if (cancelled) {
             error = "Cancelled";
-            return false;
+            return ProfileResult::Failed;
         }
+        if (session.gtg != p.name || session.xid != p.uuid)
+            auth::TokenStore::Open(path)->Publish([&](auth::State& state) {
+                state.data.xsts[kSession].gtg = p.name;
+                state.data.xsts[kSession].xid = p.uuid;
+            });
         std::lock_guard lock(mutex);
+        capes = std::move(ownedCapes);
         profile = std::move(p);
-        return true;
+        return ProfileResult::Loaded;
     }
 }
 
@@ -316,30 +357,6 @@ namespace perlin::java {
                     (r.error.empty() ? "" : ": " + r.error) + ")";
             return false;
         }
-    }
-    bool FetchCapes(const Profile& p, std::vector<OwnedCape>& out, std::string& error) {
-        out.clear();
-        auto r = perlin::http::Request("api.minecraftservices.com", 443, true, "GET", "/minecraft/profile",
-                                       {}, {}, Bearer(p));
-        if (!Ok(r, "Minecraft profile", error))
-            return false;
-        Value v;
-        std::string why;
-        if (!Value::Parse(r.body, v, why)) {
-            error = "Minecraft profile: " + why;
-            return false;
-        }
-        if (const auto* capes = v.Find("capes"); capes && capes->IsArray())
-            for (const auto& c : capes->array) {
-                OwnedCape cape;
-                cape.id = Get(c, "id");
-                cape.alias = Get(c, "alias");
-                cape.texture = TexturePath(Get(c, "url"));
-                cape.active = Get(c, "state") == "ACTIVE";
-                if (!cape.id.empty())
-                    out.push_back(std::move(cape));
-            }
-        return true;
     }
     bool UploadSkin(const Profile& p, const std::vector<uint8_t>& png, bool slim, std::string& error) {
         const std::string boundary =

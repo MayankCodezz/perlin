@@ -3,11 +3,12 @@
 #include <stb_image.h>
 
 #include "client/systems/renderer/gpu/pack/ProgramResources.hpp"
-#include "client/systems/renderer/gpu/FeedbackPoolPlan.hpp"
-#include "client/systems/renderer/gpu/PackTargetPolicy.hpp"
-#include "client/systems/renderer/gpu/PackFrameWork.hpp"
-#include "client/systems/renderer/gpu/PackEntityPolicy.hpp"
-#include "client/systems/renderer/gpu/JavaPack.hpp"
+#include "client/systems/renderer/gpu/pack/FeedbackPoolPlan.hpp"
+#include "client/systems/renderer/gpu/pack/PackTargetPolicy.hpp"
+#include "client/systems/renderer/gpu/pack/PackMipPolicy.hpp"
+#include "client/systems/renderer/gpu/pack/PackFrameWork.hpp"
+#include "client/systems/renderer/gpu/pack/PackEntityPolicy.hpp"
+#include "client/systems/renderer/gpu/pack/JavaPack.hpp"
 #include "client/systems/renderer/gpu/pack/ProgramHelpers.hpp"
 #include "client/systems/javashaders/Biomes.hpp"
 #include "util/Log.hpp"
@@ -17,10 +18,10 @@
 #include "client/systems/javashaders/PackSource.hpp"
 #include "client/systems/javashaders/PackTextureUtil.hpp"
 #include "client/systems/javashaders/ShaderUsage.hpp"
-#include "client/systems/renderer/gpu/JavaProgramCache.hpp"
+#include "client/systems/renderer/gpu/pack/JavaProgramCache.hpp"
 #include "client/systems/javashaders/GlslTokens.hpp"
-#include "client/systems/renderer/gpu/PackConvert.hpp"
-#include "client/systems/renderer/gpu/PackSkyMesh.hpp"
+#include "client/systems/renderer/gpu/pack/PackConvert.hpp"
+#include "client/systems/renderer/gpu/pack/PackSkyMesh.hpp"
 #include "util/ThreadPool.hpp"
 #include "util/FileIo.hpp"
 
@@ -338,9 +339,9 @@ namespace perlin::gpu {
             if (ct.raw) {
                 conduit::texture_dim dim = conduit::texture_dim::tex2d;
                 if (const conduit::texture_handle t = LoadRawTexture(ct, dim)) {
-                    customTextures[key] = t;
-                    customSamplers[key] = SamplerForPackTexture(ct.path);
-                    customDims[key] = dim;
+                    customTextures[key] = {t, SamplerForPackTexture(ct.path), dim};
+                    if (dim == conduit::texture_dim::tex3d)
+                        customTypedKeys[ct.stage + ":" + CanonicalSamplerName(ct.sampler) + ":3D"] = key;
                 } else {
                     Log("jshader", "texture {}: raw data {} could not be loaded", ct.sampler.c_str(),
                         ct.path.c_str());
@@ -352,8 +353,7 @@ namespace perlin::gpu {
                 continue;
             }
             if (const conduit::texture_handle t = LoadPackTexture(ct.path)) {
-                customTextures[key] = t;
-                customSamplers[key] = SamplerForPackTexture(ct.path);
+                customTextures[key] = {t, SamplerForPackTexture(ct.path), {}};
             } else {
                 Log("jshader", "texture {}: {} could not be loaded", ct.sampler.c_str(), ct.path.c_str());
             }
@@ -364,14 +364,15 @@ namespace perlin::gpu {
         std::set<std::string> names;
         for (const jshader::ProgramInfo& p : jshader::StandardPrograms())
             names.insert(p.name);
-        for (const char* base : {"begin", "prepare", "deferred", "composite", "shadowcomp"})
+        for (const char* base : {"setup", "begin", "prepare", "deferred", "composite", "shadowcomp"})
             for (const std::string& n : instance->PassChain(base))
                 names.insert(n);
         names.insert("final");
         return names;
     }
 
-    jshader::ShaderUsage JavaPack::CollectUsage() const {
+    jshader::ShaderUsage JavaPack::CollectUsage() {
+        shadowReadsHistory = false;
         jshader::ShaderUsage total;
         for (const std::string& name : UsageProgramNames()) {
             if (!instance->ProgramExists(name))
@@ -379,13 +380,46 @@ namespace perlin::gpu {
             const auto src = instance->Program(name);
             if (!src || !src->found)
                 continue;
-            total.Merge(jshader::ScanShaderText(src->vertex.text));
-            total.Merge(jshader::ScanShaderText(src->fragment.text));
+            const bool raster = name == "shadow" || name.starts_with("shadow_") || name == "dh_shadow";
+            const auto scan = [&](std::string_view text) {
+                const auto usage = jshader::ScanShaderText(text);
+                if (raster && (usage.shadowTex1 || text.contains("\\") || text.contains("##")))
+                    shadowReadsHistory = true;
+                total.Merge(usage);
+            };
+            scan(src->vertex.text);
+            scan(src->fragment.text);
+            scan(src->geometry.text);
+            scan(src->tessControl.text);
+            scan(src->tessEvaluation.text);
             for (const jshader::ExpandedSource& kernel : src->compute)
-                total.Merge(jshader::ScanShaderText(kernel.text));
-            for (int b : src->drawBuffers)
-                if (b >= 0 && b < jshader::kMaxColorTex)
-                    total.colorTex[static_cast<size_t>(b)] = true;
+                scan(kernel.text);
+            const bool shadowRaster =
+                name == "shadow" || name.starts_with("shadow_") || jshader::ShadowComposite(name);
+            if (shadowRaster && (!src->fragment.text.empty() || !src->vertex.text.empty())) {
+                total.shadow = true;
+                if (src->hasDrawBuffersTag) {
+                    for (int b : src->drawBuffers)
+                        if (b >= 0 && b < static_cast<int>(total.shadowColor.size()))
+                            total.shadowColor[static_cast<size_t>(b)] = true;
+                } else {
+                    const auto count = src->fragment.text.empty()
+                                           ? size_t{1}
+                                           : jshader::FragmentOutputCount(src->fragment.text);
+                    for (size_t b = 0; b < total.shadowColor.size() && b < count; ++b)
+                        total.shadowColor[b] = true;
+                }
+            } else if (name != "final") {
+                if (src->hasDrawBuffersTag) {
+                    for (int b : src->drawBuffers)
+                        if (b >= 0 && b < jshader::kMaxColorTex)
+                            total.colorTex[static_cast<size_t>(b)] = true;
+                } else if (!src->fragment.text.empty()) {
+                    const auto count = jshader::FragmentOutputCount(src->fragment.text);
+                    for (size_t b = 0; b < total.colorTex.size() && b < count; ++b)
+                        total.colorTex[b] = true;
+                }
+            }
         }
         return total;
     }
@@ -399,7 +433,13 @@ namespace perlin::gpu {
         }
         for (size_t i = 0; i < usage.shadowColor.size(); i++)
             shadowColorUsed[i] = shadowColorUsed[i] || usage.shadowColor[i];
-        shadowUsed = shadowUsed || usage.shadow;
+        for (const auto& [name, pc] : config.programs)
+            if (jshader::ShadowComposite(name))
+                for (const auto& [index, flip] : pc.flip)
+                    if (flip && index >= 0 && index < 2)
+                        shadowColorUsed[index] = true;
+        shadowUsed = shadowUsed || usage.shadow || shadowColorUsed[0] || shadowColorUsed[1];
+        shadowTex1Used = usage.shadowTex1;
         depthTexUsed[1] = usage.depthTex1;
         depthTexUsed[2] = usage.depthTex2;
     }
@@ -428,20 +468,80 @@ namespace perlin::gpu {
     void JavaPack::ScanUsage() {
         depthTexUsed[0] = true;
         ApplyUsage(CollectUsage());
+        for (const auto& [name, program] : config.programs)
+            for (const auto& [index, flip] : program.flip)
+                if (flip && index >= 0 && index < jshader::kMaxColorTex) {
+                    bufs[static_cast<size_t>(index)].used = true;
+                }
         CreateImplicitImages();
         config.shadowEnabled = instance->ProgramExists("shadow") && instance->ProgramEnabled("shadow");
         if (config.shadowEnabled)
             shadowUsed = true;
     }
 
+    uint32_t JavaPack::ColorMipCount(size_t index) const {
+        const jshader::BufferSetup& cfg = config.color[index];
+        return PackMipCount(bufs[index].w, bufs[index].h, cfg.mipmap,
+                            gpu.Caps().format_support(ToFormat(cfg.format)));
+    }
+
+    bool JavaPack::CreateColorTexture(size_t index, int slot) {
+        Buffer& b = bufs[index];
+        const auto usage = conduit::texture_usage::color_target | conduit::texture_usage::sampled |
+                           conduit::texture_usage::copy_src | conduit::texture_usage::copy_dst |
+                           (b.asImage ? conduit::texture_usage::storage : conduit::texture_usage{});
+        b.tex[slot] = MakeTexture(b.w, b.h, ToFormat(config.color[index].format), usage,
+                                  b.asImage ? "pack color (image)" : "pack color", ColorMipCount(index));
+        return static_cast<bool>(b.tex[slot]);
+    }
+
+    conduit::texture_handle JavaPack::ColorTexture(size_t index) {
+        Buffer& b = bufs[index];
+        if (b.used && !b.tex[b.cur] && CreateColorTexture(index, b.cur))
+            DeferClear({b.tex[b.cur], b.clearColor, b.w, b.h});
+        return b.used ? b.tex[b.cur] : conduit::texture_handle{};
+    }
+
+    // Packs name many buffers in shared code that none of their compiled programs uses.
+    std::array<bool, jshader::kMaxColorTex> JavaPack::ColorBuffersInUse() const {
+        std::array<bool, jshader::kMaxColorTex> inUse{};
+        inUse[0] = true;
+        for (const auto& [key, program] : programs) {
+            for (const SamplerBind& sampler : program->samplers)
+                if (sampler.kind == Kind::Color)
+                    inUse[static_cast<size_t>(sampler.index)] = true;
+            for (const int index : program->attachments)
+                if (index >= 0 && index < jshader::kMaxColorTex)
+                    inUse[static_cast<size_t>(index)] = true;
+        }
+        for (size_t i = 0; i < inUse.size(); ++i)
+            inUse[i] = bufs[i].used && (inUse[i] || bufs[i].needsAlternate || bufs[i].asImage);
+        return inUse;
+    }
+
     bool JavaPack::CreateTargets(uint32_t w, uint32_t h) {
         width = w;
         height = h;
-        const auto renderable = [&](jshader::BufferFormat& f, bool& linear) {
+        const auto renderable = [&](jshader::BufferFormat& f, bool& linear, bool mipmap = false) {
             const conduit::format_use use = gpu.Caps().format_support(ToFormat(f));
-            if (gpu.Api() != conduit::api::gles && gpu.Api() != conduit::api::webgpu &&
-                use == conduit::format_use::none)
+            // Shader packs store packed IDs, bit fields and history in these
+            // targets. Quietly substituting half floats corrupts their data.
+            using F = jshader::BufferFormat;
+            const bool exact = f == F::RGBA32F || f == F::R32F || f == F::RG32F || f == F::RGBA32I ||
+                               f == F::RGBA16 || f == F::RGB16 || f == F::RG16 || f == F::R16;
+            if (gpu.Api() != conduit::api::gles && gpu.Api() != conduit::api::opengl &&
+                gpu.Api() != conduit::api::webgpu && use == conduit::format_use::none)
                 return true;
+            if (exact) {
+                const auto choice = ChooseExactPackTarget(use, linear, gpu.Api() == conduit::api::webgpu);
+                if (!choice.valid) {
+                    Log("jshader", "required high-precision buffer format {} unsupported (no lossy fallback)",
+                        static_cast<int>(f));
+                    return false;
+                }
+                linear = choice.linear;
+                return true;
+            }
             // WebGPU's fixed Java sampler layout declares filterable floats.
             if (gpu.Api() == conduit::api::webgpu &&
                 !conduit::has(use, conduit::format_use::sampled_linear)) {
@@ -454,9 +554,14 @@ namespace perlin::gpu {
                 }
                 return false;
             }
+            // RGBA16F can represent every finite R11G11B10F value and can
+            // supply mipmaps on devices that lack blits for the packed format.
+            const bool needsMipBlit = mipmap && f == F::R11F_G11F_B10F;
             const auto choice =
                 ChoosePackTarget(use, gpu.Caps().format_support(conduit::format::rgba16_float), linear,
-                                 gpu.Api() == conduit::api::gles || gpu.Api() == conduit::api::webgpu);
+                                 (gpu.Api() == conduit::api::gles || gpu.Api() == conduit::api::opengl) ||
+                                     gpu.Api() == conduit::api::webgpu,
+                                 needsMipBlit);
             if (!choice.valid) {
                 Log("jshader",
                     "buffer format {} and RGBA16F cannot be used as sampled blendable render targets on this GPU",
@@ -477,17 +582,21 @@ namespace perlin::gpu {
         for (int i = 0; i < jshader::kMaxColorTex; i++) {
             const size_t index = static_cast<size_t>(i);
             if (bufs[index].used && !bufs[index].asImage &&
-                !renderable(config.color[index].format, config.color[index].linear))
+                !renderable(config.color[index].format, config.color[index].linear,
+                            config.color[index].mipmap))
                 return false;
         }
         for (int i = 0; i < 2; ++i)
-            if (shadowColorUsed[i] && !renderable(config.shadowColorFormat[i], config.shadowColorLinear[i]))
+            if (shadowColorUsed[i] && !renderable(config.shadowColorFormat[i], config.shadowColorLinear[i],
+                                                  config.shadowColorMipmap[i]))
                 return false;
-        constexpr conduit::texture_usage kColor = conduit::texture_usage::color_target |
-                                                  conduit::texture_usage::sampled |
-                                                  conduit::texture_usage::copy_src;
+        constexpr conduit::texture_usage kColor =
+            conduit::texture_usage::color_target | conduit::texture_usage::sampled |
+            conduit::texture_usage::copy_src | conduit::texture_usage::copy_dst;
+        const auto inUse = ColorBuffersInUse();
         for (int i = 0; i < jshader::kMaxColorTex; i++) {
-            Buffer& b = bufs[static_cast<size_t>(i)];
+            const auto index = static_cast<size_t>(i);
+            Buffer& b = bufs[index];
             if (!b.used)
                 continue;
             const jshader::BufferSetup& cfg = config.color[static_cast<size_t>(i)];
@@ -497,20 +606,18 @@ namespace perlin::gpu {
             b.h = cfg.fixedHeight > 0
                       ? static_cast<uint32_t>(cfg.fixedHeight)
                       : std::max(1u, static_cast<uint32_t>(static_cast<float>(h) * cfg.scaleY));
-            if (b.asImage) {
-                b.tex[0] = MakeTexture(b.w, b.h, ToFormat(cfg.format),
-                                       kColor | conduit::texture_usage::storage, "pack color (image)");
-                if (!b.tex[0])
-                    return false;
-                b.tex[1] = b.tex[0];
-            } else {
-                for (auto& k : b.tex) {
-                    k = MakeTexture(b.w, b.h, ToFormat(cfg.format), kColor, "pack color");
-                    if (!k)
-                        return false;
-                }
+            if (!ColorMipCount(index)) {
+                lastError = "colortex" + std::to_string(i) +
+                            ": requested mipmap generation is unsupported for this format/backend";
+                return false;
             }
             b.cur = 0;
+            if (inUse[index] && !CreateColorTexture(index, 0))
+                return false;
+            if (b.asImage)
+                b.tex[1] = b.tex[0];
+            else if (b.needsAlternate && !CreateColorTexture(index, 1))
+                return false;
         }
         constexpr conduit::texture_usage kDepth =
             conduit::texture_usage::depth_target | conduit::texture_usage::sampled |
@@ -518,22 +625,54 @@ namespace perlin::gpu {
         for (size_t i = 0; i < 3; ++i) {
             if (i && !depthTexUsed[i])
                 continue;
-            depth[i] = MakeTexture(w, h, conduit::format::d32_float, kDepth, "pack depth");
+            const uint32_t mips = PackMipCount(w, h, i == 0 && config.depthMipmap,
+                                               gpu.Caps().format_support(conduit::format::d32_float));
+            if (!mips) {
+                lastError = "requested depthtex0 mipmaps unsupported by this renderer";
+                return false;
+            }
+            depth[i] = MakeTexture(w, h, conduit::format::d32_float, kDepth, "pack depth", mips);
             if (!depth[i])
                 return false;
         }
         if (shadowUsed) {
             const uint32_t res = static_cast<uint32_t>(config.shadowMapResolution);
-            shadowDepth = MakeTexture(res, res, conduit::format::d32_float, kDepth, "pack shadow depth");
-            shadowDepthNoTranslucents = MakeTexture(res, res, conduit::format::d32_float, kDepth,
-                                                    "pack shadow depth (no translucents)");
-            for (int i = 0; i < 2; i++)
-                if (shadowColorUsed[i])
-                    shadowColor[i] =
-                        MakeTexture(res, res, ToFormat(config.shadowColorFormat[i]),
-                                    kColor | conduit::texture_usage::copy_dst, "pack shadow color");
-            if (!shadowDepth || (gpu.Api() == conduit::api::webgpu && !shadowDepthNoTranslucents))
+            const auto support = gpu.Caps().format_support(conduit::format::d32_float);
+            const uint32_t m0 = PackMipCount(res, res, config.shadowMipmap[0], support);
+            const uint32_t m1 = shadowTex1Used ? PackMipCount(res, res, config.shadowMipmap[1], support) : 1;
+            if (!m0 || !m1) {
+                lastError = "requested shadow depth mipmaps unsupported by this renderer";
                 return false;
+            }
+            shadowDepth = MakeTexture(res, res, conduit::format::d32_float, kDepth, "pack shadow depth", m0);
+            if (shadowTex1Used)
+                shadowDepthNoTranslucents = MakeTexture(res, res, conduit::format::d32_float, kDepth,
+                                                        "pack shadow depth (no translucents)", m1);
+            for (int i = 0; i < 2; i++) {
+                if (!shadowColorUsed[i])
+                    continue;
+                const auto format = ToFormat(config.shadowColorFormat[i]);
+                const uint32_t mips =
+                    PackMipCount(res, res, config.shadowColorMipmap[i], gpu.Caps().format_support(format));
+                if (!mips) {
+                    lastError = "requested shadow color mipmaps unsupported by this renderer";
+                    return false;
+                }
+                shadowColor[i] = MakeTexture(res, res, format, kColor, "pack shadow color", mips);
+                if (shadowCompositeTargets) {
+                    shadowColorAlt[i] =
+                        MakeTexture(res, res, format, kColor, "pack shadow color alternate", mips);
+                    if (!shadowColorAlt[i]) {
+                        lastError = "could not allocate shadow composite alternate target";
+                        return false;
+                    }
+                }
+            }
+            if (!shadowDepth || (shadowTex1Used && !shadowDepthNoTranslucents) ||
+                (shadowColorUsed[0] && !shadowColor[0]) || (shadowColorUsed[1] && !shadowColor[1])) {
+                lastError = "could not allocate shader pack shadow attachments";
+                return false;
+            }
         }
         for (Image& img : images)
             if (img.colorBuffer >= 0) {
@@ -547,6 +686,11 @@ namespace perlin::gpu {
     }
 
     void JavaPack::DestroyTargets() {
+        mipValidity.clear();
+        pendingClears.clear();
+        pendingImageWrites.clear();
+        setupDone = false;
+        resetPackHistory = true;
         conduit::device& dev = gpu.Dev();
         for (auto& kv : groups)
             dev.destroy(kv.second);
@@ -557,7 +701,7 @@ namespace perlin::gpu {
             bool persistent = t == white || t == flatNormal || t == blackTex || t == noise ||
                               std::ranges::find(staticTextures, t) != staticTextures.end();
             for (auto& kv : customTextures)
-                persistent = persistent || kv.second == t;
+                persistent = persistent || kv.second.texture == t;
             if (persistent) {
                 keep.push_back(t);
             } else {
@@ -587,9 +731,11 @@ namespace perlin::gpu {
         dummyStorage = {};
         for (Buffer& b : bufs)
             b.tex[0] = b.tex[1] = {};
+        sharedDepthSnapshot = false;
         depth[0] = depth[1] = depth[2] = {};
         shadowDepth = {};
         shadowDepthNoTranslucents = {};
+        sharedShadowSnapshot = false;
         shadowCleared = false;
         tracker.ForgetShadow();
         shadowReuse = false;
@@ -597,6 +743,8 @@ namespace perlin::gpu {
         shadowCacheDepth = shadowCacheColor[0] = shadowCacheColor[1] = {};
         feedback.clear();
         shadowColor[0] = shadowColor[1] = {};
+        shadowColorAlt[0] = shadowColorAlt[1] = {};
+        shadowColorFlipped[0] = shadowColorFlipped[1] = false;
     }
 
 }

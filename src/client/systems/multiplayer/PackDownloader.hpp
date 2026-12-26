@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,17 @@ namespace perlin {
         Result OnDataInfo(const proto::ResourcePackDataInfoPacket& info);
         Result OnChunk(const proto::ResourcePackChunkDataPacket& chunk);
 
+        void SetStack(const std::vector<proto::ResourcePackIdVersionsEntry>& stack);
         void MountAll();
+        bool HasStack() const {
+            return stackReceived;
+        }
+        void RequestValidation() {
+            validationRequested = true;
+        }
+        bool ReadyToMount() const {
+            return AllReceived() && (stackReceived || validationRequested);
+        }
         struct PackFile {
             std::string path, fileName, uuid, key;
         };
@@ -63,10 +74,11 @@ namespace perlin {
             uint32_t chunkCount = 0;
             uint32_t next = 0;
             uint32_t requested = 0;
-            // Like the game: request up to 100 chunks at once, then one more
-            // for every chunk that arrives.
+            // Bound both the count and the bytes of outstanding requests.
+            // Large Realm chunks otherwise overwhelm a single SCTP stream.
             uint32_t window = 100;
             uint64_t size = 0;
+            uint64_t received = 0;
             std::vector<uint8_t> hash;
             std::vector<uint8_t> data;
 
@@ -74,9 +86,14 @@ namespace perlin {
             std::map<uint32_t, std::vector<uint8_t>> held;
         };
         struct Offered {
-            std::string fileName, uuid, key;
+            std::string fileName, uuid, key, version;
         };
-        std::vector<Offered> offeredPacks;
+        std::vector<Offered> offeredPacks, orderedPacks;
+        bool stackReceived = false;
+        bool validationRequested = false;
+        const std::vector<Offered>& EffectivePacks() const {
+            return stackReceived ? orderedPacks : offeredPacks;
+        }
         std::string currentKey;
         std::vector<std::string> queuedKeys;
         std::chrono::steady_clock::time_point requestedAt;
@@ -88,11 +105,13 @@ namespace perlin {
         std::string directory;
         std::set<std::string> awaiting;
         std::map<std::string, std::string> fileFor;
+        std::map<std::string, uint64_t> offeredSizes;
         std::map<std::string, Active> active;
         size_t downloaded = 0, cached = 0;
 
-        bool Store(const std::string& fileName, const std::vector<uint8_t>& bytes);
+        bool Store(const std::string& fileName, std::span<const uint8_t> bytes);
         bool Have(const std::string& fileName, uint64_t size) const;
+        void RecordCompleted(const std::string& fileName, uint64_t offeredSize, uint64_t actualSize);
     };
 
 }

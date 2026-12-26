@@ -1,15 +1,23 @@
 #pragma once
+#include "client/systems/entity/AnimationSet.hpp"
+#include "client/systems/entity/HurtOverlay.hpp"
+#include "client/systems/entity/ItemTumble.hpp"
+#include "client/systems/entity/NametagLayout.hpp"
 #include <unordered_set>
 #include "client/systems/text/FontTexture.hpp"
+#include "client/systems/entity/TextureDecodes.hpp"
+#include <mutex>
 #include <optional>
 #include <span>
 #include "client/systems/particle/DataParticles.hpp"
 #include "client/systems/config/Options.hpp"
 #include "client/systems/particle/ParticleSystem.hpp"
+#include "client/systems/entity/ActorLook.hpp"
 #include "client/systems/entity/EntityAssets.hpp"
-#include "client/systems/model/EntityTracker.hpp"
+#include "client/systems/actor/EntityTracker.hpp"
 #include "client/systems/gfx/RenderContext.hpp"
 
+#include <algorithm>
 #include <array>
 #include "client/systems/entity/BlockEntityMeshes.hpp"
 #include <functional>
@@ -20,6 +28,7 @@
 #include "util/BoundedVectorPool.hpp"
 
 namespace perlin {
+    class BlockRegistry;
     class HandRenderer;
 }
 
@@ -30,7 +39,8 @@ namespace perlin::ui {
 namespace perlin::entity {
     class EntityRenderer {
     public:
-        EntityRenderer();
+        EntityRenderer(ui::UiAssets& uiAssets, ui::McFont& font, BlockRegistry& palette, ServerPacks& packs,
+                       material::Registry& materials);
         ~EntityRenderer();
         void Initialize(RenderContext& renderer);
         std::pair<float, float> HitBox(const Entity& e) const;
@@ -44,29 +54,54 @@ namespace perlin::entity {
         std::vector<ParticleRequest> TakeParticleRequests() {
             return std::exchange(particleRequests, {});
         }
-        glm::dvec3 SeatPosition(const Entity& vehicle, bool playerRider = true) const;
+        glm::dvec3 SeatPosition(const Entity& vehicle, bool playerRider = true);
 
-        glm::dvec3 SeatPosition(const Entity& vehicle, bool playerRider, glm::dvec3 pos, float yaw) const;
+        glm::dvec3 SeatPosition(const Entity& vehicle, bool playerRider, glm::dvec3 pos, float yaw);
         bool CollisionBoxOf(const std::string& type, float& width, float& height) const {
             return assets.CollisionBox(type, width, height);
         }
         void SetItemRenderer(HandRenderer* items) {
             itemRenderer = items;
         }
-        void ResolveSeats(std::vector<Entity>& entities) const;
-        mutable std::unordered_set<int64_t> ridden; // entities with a passenger this frame
+        void ResolveSeats(std::vector<Entity>& entities, bool bedrockAnimations);
+        void ResolveTargets(std::vector<Entity>& entities, double partialTick);
         void Shutdown();
         void ClearCaches();
         void ResetReplayViews();
         void PrepareAssets();
+        RenderResources Resources() const {
+            return assets.Resources();
+        }
+        void SetPackSettings(ActivePackSettings settings) {
+            assets.packSettings = std::move(settings);
+        }
 
         struct FrameIn {
+            std::optional<ItemPhysics> itemPhysics;
+            // The colours that a mod gives to the hurt flash.
+            struct HurtTint {
+                std::optional<std::array<float, 4>> body, armor;
+            } hurtTint;
+            ThreadPool* frameWorkers = nullptr;
             bool bedrockAnimations = false;
+            bool damageTint = true;
+            const float* HurtColor(float remaining, const float (&layerColor)[4]) const {
+                if (!damageTint || remaining <= 0.0f)
+                    return nullptr;
+                if (bedrockAnimations)
+                    return kBedrockHurtColor;
+                return layerColor[3] > 0.0f ? layerColor : nullptr;
+            }
             double time = 0;
             float dt = 0.016f;
 
             float partialTick = 1.0f;
             bool replay = false;
+            // The local game is paused: hold every pose, cape, hurt flash and
+            // limb swing exactly where it was.
+            bool paused = false;
+            PlayerModel playerModel = PlayerModel::Bedrock;
+            bool bedrockOffhandParity = false;
             glm::dvec3 camera{0.0};
             std::function<glm::vec3(const glm::dvec3&)> light;
             std::function<glm::ivec2(const glm::dvec3&)> lightLevels;
@@ -91,6 +126,7 @@ namespace perlin::entity {
             bool nametagBackground = true;
             bool nametagShadow = false;
             bool perlinBadges = true;
+            bool ownPerlinBadge = true;
             bool nametags = true;
             bool nametagDepth = false;
             std::function<std::optional<std::string>(const Entity&, bool, bool, bool)> javaNameTag;
@@ -118,6 +154,7 @@ namespace perlin::entity {
                 int nameTag = 0;
                 std::string nameText;
             };
+            // Also called from the frame workers.
             std::function<const ModStyle*(const Entity&)> modStyle;
 
             struct ModMesh {
@@ -149,33 +186,47 @@ namespace perlin::entity {
                 bool soul = false;
             };
             const std::vector<FireSprite>* fire = nullptr;
-
-            bool screenFire = false;
             particle::DataWorld dataWorld;
             std::function<bool(int, std::vector<uint8_t>&)> tilePixels;
             struct MapView {
                 int width = 0, height = 0;
-                std::vector<uint32_t> pixels;
+                const std::vector<uint32_t>& pixels;
                 uint64_t revision = 0;
             };
             std::function<std::optional<MapView>(int64_t)> worldMap;
             glm::dvec3 playerPos{0.0};
             float pixelScale = 0;
             float lineWidthPx = 2.5f;
+            bool bedrockOutline = false;
+            bool bedrockStyle = false;
+            bool upscaledOutline = false;
             glm::dvec3 outlineLo{0.0}, outlineHi{0.0};
             std::vector<std::pair<glm::dvec3, glm::dvec3>> outlineShape;
             bool blobShadows = true;
 
             float ownAttackTime = -1.0f;
             float ownSwingDuration = 0.3f;
+            float ownRangedUseTicks = -1.0f;
+            float ownConsumeTicks = -1.0f;
+            bool ownAttackOffhand = false;
             bool ownUseOffhand = false;
+            bool ownSpyglassScope = false;
             bool selfShadow = false;
             int capePhysics = 1;
+            std::string ownUsedItem;
         };
-        void Render(const std::vector<Entity>& entities, const FrameIn& in);
+        struct SceneCounts {
+            size_t considered = 0, drawn = 0;
+        };
+        SceneCounts Render(const std::vector<Entity>& entities, const FrameIn& in,
+                           std::span<const Entity> sceneActors = {});
+        void DrawCracks(const FrameIn& in, const std::vector<BlockEntityDraw>& draws);
         void RenderBlockEntities(const std::vector<BlockEntityDraw>& draws, const FrameIn& in);
+        uint32_t MapTexture(int64_t id, int width, int height, const std::vector<uint32_t>& pixels,
+                            uint64_t revision);
 
         struct FpState {
+            const float* armHurtColor = nullptr;
             float attackTime = 0, armHeight = 1, offArmHeight = 1;
             bool bob = true, using_ = false, blocking = false;
             float usedTicks = 0;
@@ -204,6 +255,10 @@ namespace perlin::entity {
     private:
         std::vector<ParticleRequest> particleRequests;
         HandRenderer* itemRenderer = nullptr;
+        std::unordered_map<int64_t, size_t>
+            ridden; // vehicle UID to frame index, or entities.size() if absent
+        std::array<std::unordered_map<std::string, ActorLook>, 2> looks;
+        const ActorLook& LookOf(const Entity& e);
         struct View;
         struct SkinCache {
             std::vector<SkinVertex> vertices;
@@ -215,21 +270,24 @@ namespace perlin::entity {
                 std::array<float, 20> values{};
                 std::vector<glm::mat4> bones;
                 std::vector<UiVertex> vertices;
-                bool shade = false, flat = false, valid = false;
+                FaceShading shading = FaceShading::None;
+                bool flat = false, valid = false;
             } cpu;
         };
         std::unordered_map<const attachable::Geometry*, std::shared_ptr<SkinCache>> skinCache[2];
-        std::shared_ptr<SkinCache> SkinFor(const attachable::Geometry& geometry, bool mirror);
+        std::shared_ptr<SkinCache> SkinFor(const attachable::Geometry& geometry, bool bedrockStyle);
         void DropSkins();
         void ForgetSkinGeometry(const attachable::Geometry* geometry);
         bool skinUnsupported = false;
         struct Layer {
             std::vector<attachable::Quad> quads;
+            MeshSphere* quadSphere = nullptr;
             std::shared_ptr<SkinCache> skin;
             std::vector<glm::mat4> bones;
             // Model-space bounds depend only on the immutable skin and pose.
             mutable bool skinBoundsReady = false;
             mutable std::array<float, 4> skinBounds{0, 0, 0, -1};
+            void MeasureSkin() const;
             std::string texture;
             bool translucent = false;
             float tint[4] = {1, 1, 1, 1};
@@ -237,7 +295,7 @@ namespace perlin::entity {
             float lightMultiplier = 1.0f;
 
             float overlay[4] = {0, 0, 0, 0};
-            float hurtColor[4] = {1.0f, 0.0f, 0.0f, 0.3f};
+            float hurtColor[4] = {1.0f, 0.0f, 0.0f, 1.0f - 178.0f / 255.0f};
             float fireColor[4] = {0, 0, 0, 0};
             bool hasOverlay = false, hasFireColor = false;
 
@@ -247,14 +305,16 @@ namespace perlin::entity {
             uint32_t maskRgb = 0xFFFFFF;
 
             bool body = true;
+            bool armor = false;
             bool glint = false;
         };
+        std::vector<Layer> previewLayers;
         bool Build(const Entity& e, View& v, const FrameIn& in, std::vector<Layer>& layers, float& scale,
                    bool paperDoll = false);
         bool RunAnimations(const Entity& e, View& v, const ClientEntityDef& def, attachable::Pose& pose,
-                           const FrameIn& in, const attachable::Geometry* bindGeometry, bool nativePlayer);
-        void Draw(const Entity& e, const View& v, std::span<const Layer> layers, float scale,
-                  const FrameIn& in, const FrameIn::ModStyle* style = nullptr);
+                           const attachable::Geometry* bindGeometry, bool nativePlayer);
+        void Draw(const Entity& e, const ActorLook& look, const View& v, std::span<const Layer> layers,
+                  float scale, const FrameIn& in, const FrameIn::ModStyle* style = nullptr);
         const FpState* fp = nullptr;
         bool shadowOnlyPass = false;
         void DrawModMeshes(const FrameIn& in);
@@ -267,36 +327,78 @@ namespace perlin::entity {
         uint32_t TextureFor(const Entity& e, const std::string& key);
         void Track(const Entity& e, View& v, const FrameIn& in);
         bool BeginFrame();
-        void RenderEntity(const Entity& e, const FrameIn& in);
-        bool OutsideFrustum(const Entity& e, const View& v, const FrameIn& in);
-        void QueueBlobShadow(const Entity& e, const View& v, bool modelHidden, const FrameIn& in);
-        void QueueNameTag(const Entity& e, const View& v, const FrameIn::ModStyle* style,
-                          const glm::dvec3& delta, const FrameIn& in);
+        struct PreparedActor {
+            View* view = nullptr;
+            const ActorLook* look = nullptr;
+            bool hidden = false, equipment = false;
+        };
+        AnimationSet animations;
+        void ChooseAnimations(const FrameIn& in) {
+            animations =
+                entity::ChooseAnimations(in.playerModel, in.bedrockAnimations, in.bedrockOffhandParity);
+        }
+        PreparedActor PrepareActor(const Entity& e, const ActorLook& look, const FrameIn& in);
+        bool AdvanceView(const Entity& e, View& v, const FrameIn& in) const;
+        void RenderEntity(const Entity& e, const FrameIn& in, PreparedActor actor, bool advanced);
+        std::vector<PreparedActor> preparedActors;
+        BlockEntityPieces blockEntityPieces;
+        uint64_t trackingBatch = 0;
+        bool OutsideFrustum(const Entity& e, const ActorLook& look, const View& v, const FrameIn& in);
+        void QueueBlobShadow(const Entity& e, const ActorLook& look, const View& v, bool modelHidden,
+                             const FrameIn& in);
+        void QueueNameTag(const Entity& e, const ActorLook& look, const View& v,
+                          const FrameIn::ModStyle* style, const glm::dvec3& delta, const FrameIn& in);
         void SetPackLightAt(const glm::dvec3& at, const FrameIn& in);
-        void DrawBlockEntity(const Entity& e, const View& v, const FrameIn& in);
-        void DrawDroppedItem(const Entity& e, const View& v, const FrameIn& in);
-        void DrawExperienceOrb(const Entity& e, const View& v, const FrameIn& in);
-        void DrawStyledLayers(const Entity& e, const View& v, const std::vector<Layer>& layers, float scale,
-                              const FrameIn::ModStyle* style, const FrameIn& in);
+        void DrawBlockEntity(const Entity& e, const ActorLook& look, const View& v, const FrameIn& in);
+        void DrawDroppedItem(const Entity& e, View& v, const FrameIn& in);
+        void DrawExperienceOrb(const Entity& e, const ActorLook& look, const View& v, const FrameIn& in);
+        void DrawStyledLayers(const Entity& e, const ActorLook& look, const View& v,
+                              const std::vector<Layer>& layers, float scale, const FrameIn::ModStyle* style,
+                              const FrameIn& in);
         static double LayerReuseSeconds(const Entity& e, double dist2);
-        void DrawModelEntity(const Entity& e, View& v, const FrameIn::ModStyle* style,
+        // Whether the layers cached in v can be drawn again this frame instead of
+        // evaluating the pose. Pure apart from reading v, safe on frame workers.
+        bool PoseReusable(const Entity& e, const ActorLook& look, const View& v, const FrameIn& in,
+                          double dist2) const;
+        // Pose evaluation for one actor on a frame worker, ahead of the draw pass.
+        void PrebuildActor(const Entity& e, const PreparedActor& actor, const FrameIn& in);
+        // Guards the caches Build shares between actors (skins, geometry libraries,
+        // warnings, particle requests, the item renderer's attachables).
+        mutable std::mutex sharedMutex;
+        // The item renderer's attachables keep animation and lookup state of their own.
+        std::mutex itemMutex;
+        bool WarnOnce(const std::string& key);
+        std::vector<uint32_t> retiredSkins;
+        uint64_t frameSerial = 0;
+        void DrawModelEntity(const Entity& e, const ActorLook& look, View& v, const FrameIn::ModStyle* style,
                              const glm::dvec3& delta, const FrameIn& in);
         static void ReportProfile();
         void QueueHitboxes(const std::vector<Entity>& entities, const FrameIn& in);
         void QueueChunkBorders(const FrameIn& in);
-        void QueueFishingLines(const std::vector<Entity>& entities, const FrameIn& in);
-        void QueueLightning(const std::vector<Entity>& entities, const FrameIn& in);
-        void TickPlayerBody(const Entity& e, View& v, float dt, float prevYaw, bool classic);
+        void QueueFishingLines(std::span<const Entity* const> hooks, const std::vector<Entity>& entities,
+                               const FrameIn& in);
+        void QueueLightning(std::span<const Entity* const> bolts, const FrameIn& in);
+        static void TickPlayerBody(const Entity& e, View& v, float dt, float prevYaw, PlayerLook look);
+        struct EffectMaterial {
+            std::string name;
+            bool found = false, blending = false;
+            MaterialInfo info;
+        };
+        std::vector<EffectMaterial> effectMaterials;
+        uint32_t effectMaterialsFrom = 0;
+        const EffectMaterial& EffectMaterialOf(std::string_view name);
+        void StyleFromMaterial(UiDraw& draw, std::string_view name);
         void DrawShadow(const glm::dvec3& pos, float radius, float strength, const FrameIn& in);
         uint32_t shadowTexture = 0;
         struct Tag {
+            uint64_t runtimeId = 0;
             std::string text;
             glm::dvec3 at;
             bool sneaking = false;
             std::string badgeName;
-            bool javaEdition = false;
         };
         std::vector<Tag> tags;
+        std::vector<NametagLayout> tagLayouts;
         void DrawNametags(const FrameIn& in);
         uint32_t TextureByPath(const std::string& path);
         void DrawPainting(const Entity& e, const FrameIn& in);
@@ -305,6 +407,9 @@ namespace perlin::entity {
         int FlipbookFrames(const std::string& name);
         using ParticleBatchPool = BoundedVectorPool<ParticleQuadInstance, 1024 * 1024>;
         ParticleBatchPool particleBatchPool;
+        std::vector<UiVertex> particleVertices;
+        std::vector<uint32_t> particleIndices;
+        std::vector<int8_t> particleLights;
         unsigned particleIdleFrames = 0;
         uint32_t particleSheet = 0;
         uint32_t armorGlintTexture = 0;
@@ -320,25 +425,42 @@ namespace perlin::entity {
 
         RenderContext* renderer = nullptr;
         ui::UiAssets& uiAssets;
+        ui::McFont& font;
+        BlockRegistry& palette;
+        material::Registry& materials;
         EntityAssets assets;
         bool assetsReady = false;
-        std::unordered_map<uint64_t, std::unique_ptr<View>> views;
+        std::unordered_map<uint64_t, std::unique_ptr<View>> views, dollViews;
+        double lastViewFrame = 0, nextViewExpiry = 0;
         std::unordered_map<std::string, uint32_t> textures;
+        // Entity textures decoded (and colour-masked / emissive-split) off the render thread; a
+        // layer whose texture is still decoding is skipped until it is ready.
+        TextureDecodes decoding;
         struct DynamicMapTexture {
             uint32_t texture = 0;
             uint64_t revision = 0;
             int width = 0, height = 0;
         };
         std::unordered_map<int64_t, DynamicMapTexture> mapTextures;
-        std::unordered_map<uint64_t, uint32_t> skinTextures, capeTextures, capeModelTextures;
+        std::unordered_map<uint64_t, uint32_t> skinTextures, faceTextures, capeTextures, capeModelTextures;
         std::unordered_map<uint64_t, std::weak_ptr<const SkinData>> skinOwners;
         void PruneSkinCaches();
-        std::unordered_map<uint64_t, std::unique_ptr<attachable::GeometryLibrary>> skinGeometry;
-        std::unordered_map<uint64_t, std::unique_ptr<attachable::Geometry>> voxelGeometry;
+        // Map nodes survive rehash. Only the render thread erases them,
+        // between worker batches, so unrelated skins can initialize in parallel.
+        template <class T> struct GeometryEntry {
+            std::once_flag ready;
+            T value;
+        };
+        std::unordered_map<uint64_t, GeometryEntry<attachable::GeometryLibrary>> skinGeometry;
+        std::array<std::unordered_map<uint64_t, GeometryEntry<attachable::Geometry>>, 2> voxelGeometry;
         attachable::GeometryLibrary capeGeometries;
         bool capeGeometriesTried = false;
         std::vector<uint32_t> pendingMeshes;
-        std::array<std::vector<attachable::Quad>, 11> orbGeometry;
+        struct OrbGeometry {
+            std::vector<attachable::Quad> quads;
+            MeshSphere sphere;
+        };
+        std::array<OrbGeometry, 11> orbGeometry;
         size_t drawn = 0, considered = 0, unrenderable = 0, culled = 0;
         struct Line {
             glm::dvec3 a, b;
@@ -349,7 +471,6 @@ namespace perlin::entity {
         std::vector<Line> lines;
         void AddBox(const glm::dvec3& lo, const glm::dvec3& hi, uint32_t colour, float width = 1.0f);
         void AddShapeOutline(const std::vector<std::pair<glm::dvec3, glm::dvec3>>& boxes, uint32_t colour);
-        void DrawCracks(const FrameIn& in);
         size_t outlineLineStart = 0;
         void DrawLines(const FrameIn& in);
         std::string loadedRoot;

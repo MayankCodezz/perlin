@@ -12,8 +12,10 @@
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -152,7 +154,18 @@ namespace {
     }
 
     void Dump(const std::string& name, const std::string& text) {
-        std::ofstream("/tmp/jshader_" + name) << text;
+        std::error_code ec;
+        const auto directory = std::filesystem::temp_directory_path(ec);
+        if (!ec) {
+            const auto path = directory / ("jshader_" + name);
+            std::ofstream file(path);
+            if (file) {
+                file << text;
+                if (file)
+                    return;
+            }
+        }
+        std::fprintf(stderr, "could not dump shader %s\n", name.c_str());
     }
 }
 
@@ -160,7 +173,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(
             stderr,
-            "usage: jshader_check <pack> [-d dims] [-b spirv,hlsl,msl] [-o NAME=VALUE] [-v] [-p program]\n");
+            "usage: jshader_check <pack> [-d dims] [-b spirv,hlsl,msl,dxbc] [-o NAME=VALUE] [-v] [-p program]\n");
         return 2;
     }
     std::vector<std::string> dims = {"world0", "world-1", "world1"};
@@ -193,6 +206,12 @@ int main(int argc, char** argv) {
                 overrides[kv.substr(0, eq)] = kv.substr(eq + 1);
         }
     }
+    for (const std::string& backend : backends) {
+        if (backend != "spirv" && backend != "hlsl" && backend != "msl" && backend != "dxbc") {
+            std::fprintf(stderr, "unknown backend: %s\n", backend.c_str());
+            return 2;
+        }
+    }
     std::shared_ptr<PackSource> pack = OpenPack(argv[1]);
     if (!pack) {
         std::fprintf(stderr, "cannot open pack %s\n", argv[1]);
@@ -203,6 +222,8 @@ int main(int argc, char** argv) {
     env.features = BaseFeatureFlags();
     for (const char* f : {"CUSTOM_IMAGES", "COMPUTE_SHADERS", "SSBO"})
         env.features.insert(f);
+    if (std::find(backends.begin(), backends.end(), "spirv") != backends.end())
+        env.features.insert("TESSELLATION_SHADERS");
     if (!uniformBiome.empty()) {
         ShaderPackInstance probe(pack, overrides, EngineMacros(260300, false, env));
         probe.SetDimension("world0");
@@ -298,6 +319,11 @@ int main(int argc, char** argv) {
         for (const std::string& dim : dims) {
             ShaderPackInstance instance(pack, configValues, EngineMacros(260300, false, env));
             instance.SetDimension(dim);
+            for (const std::string& feature : instance.MissingFeatures()) {
+                ++bad;
+                ++reasons["required-feature"];
+                std::printf("FAIL  %s: missing required feature %s\n", dim.c_str(), feature.c_str());
+            }
 
             if (const char* blocks = std::getenv("JSHADER_BLOCKS")) {
                 BlockIdMatcher matcher;
@@ -367,6 +393,13 @@ int main(int argc, char** argv) {
                 const std::string tag = (configName.empty() ? "" : configName + ":") + dim + "/" + name;
 
                 for (size_t c = 0; c < src->compute.size(); c++) {
+                    if (!src->compute[c].ok) {
+                        ++bad;
+                        ++reasons["compute-include"];
+                        std::printf("FAIL  %-40s compute %zu include: %s\n", tag.c_str(), c,
+                                    src->compute[c].error.c_str());
+                        continue;
+                    }
                     TransformOptions copts = baseOpts;
                     const ComputeResult cr = TransformCompute(src->compute[c], copts);
                     if (!cr.ok()) {
@@ -379,9 +412,10 @@ int main(int argc, char** argv) {
                     bool pass = true;
                     for (const std::string& b : backends) {
                         const RhiShaderKind kind = b == "msl"    ? RhiShaderKind::Msl
+                                                   : b == "dxbc" ? RhiShaderKind::Dxbc
                                                    : b == "hlsl" ? RhiShaderKind::Hlsl
                                                                  : RhiShaderKind::SpirV;
-                        const RhiCompute rc = BuildRhiCompute(cr, kind, {});
+                        const RhiCompute rc = BuildRhiCompute(cr, kind, SystemDxbcCompiler());
                         if (!rc.ok) {
                             pass = false;
                             reasons["compute-" + b]++;
@@ -401,7 +435,22 @@ int main(int argc, char** argv) {
                                     cr.fixedGroups ? "fixed" : "render", cr.workGroups[0], cr.workGroups[1],
                                     cr.workGroups[2]);
                 }
-                if (src->vertex.text.empty() || src->fragment.text.empty())
+                const bool tessellated = src->HasTessellation();
+                const bool geometry = !src->geometry.text.empty();
+                if (!src->vertex.ok || !src->fragment.ok || !src->geometry.ok ||
+                    (tessellated && geometry) || ((tessellated || geometry) &&
+                        (src->vertex.text.empty() || src->fragment.text.empty()))) {
+                    ++bad;
+                    ++reasons["graphics-source"];
+                    const std::string why = !src->vertex.ok ? src->vertex.error
+                                            : !src->fragment.ok ? src->fragment.error
+                                            : !src->geometry.ok ? src->geometry.error
+                                            : !src->geometry.text.empty() ? "combined geometry and tessellation stages are unsupported"
+                                            : "tessellation requires explicit vertex and fragment stages";
+                    std::printf("FAIL  %-40s graphics source: %s\n", tag.c_str(), why.c_str());
+                    continue;
+                }
+                if (!tessellated && src->vertex.text.empty() && src->fragment.text.empty())
                     continue;
                 for (const bool toBack : {false, true}) {
                     if (toBack && name != "final")
@@ -424,28 +473,31 @@ int main(int argc, char** argv) {
 
                     if (!opts.explicitLod)
                         opts.alphaTest = "> 0.1";
-                    const ProgramResult result = TransformProgram(src->vertex, src->fragment, opts);
+                    const ProgramResult result = TransformProgram(src->vertex, src->fragment, opts,
+                        tessellated ? &src->tessControl : nullptr, tessellated ? &src->tessEvaluation : nullptr,
+                        geometry ? &src->geometry : nullptr);
                     if (std::getenv("JSHADER_HASHES"))
                         std::printf("HASH %s %zx\n", tag.c_str(),
                                     std::hash<std::string>{}(result.vertex.glsl + "\x02" +
-                                                             result.fragment.glsl + "\x02" +
-                                                             result.vertex.error + result.fragment.error));
+                                                             result.tessControl.glsl + "\x02" +
+                                                             result.tessEvaluation.glsl + "\x02" + result.geometry.glsl + "\x02" +
+                                                             result.fragment.glsl + "\x02" + result.Error()));
                     if (const char* dump = std::getenv("JSHADER_DUMP"); dump && name == dump)
                         std::printf("%s\n----\n%s\n", result.vertex.glsl.c_str(),
                                     result.fragment.glsl.c_str());
                     if (!result.ok()) {
                         bad++;
                         reasons["transform"]++;
-                        std::printf("FAIL  %-40s transform: %s%s\n", tag.c_str(), result.vertex.error.c_str(),
-                                    result.fragment.error.c_str());
+                        std::printf("FAIL  %-40s transform: %s\n", tag.c_str(), result.Error().c_str());
                         continue;
                     }
                     bool pass = true;
                     for (const std::string& b : backends) {
                         const RhiShaderKind kind = b == "msl"    ? RhiShaderKind::Msl
+                                                   : b == "dxbc" ? RhiShaderKind::Dxbc
                                                    : b == "hlsl" ? RhiShaderKind::Hlsl
                                                                  : RhiShaderKind::SpirV;
-                        const RhiProgram rp = BuildRhiProgram(result, kind, {});
+                        const RhiProgram rp = BuildRhiProgram(result, kind, SystemDxbcCompiler());
                         if (!rp.ok) {
                             pass = false;
                             reasons[b]++;
@@ -454,6 +506,11 @@ int main(int argc, char** argv) {
                             if (verbose) {
                                 Dump(name + ".vert", result.vertex.glsl);
                                 Dump(name + ".frag", result.fragment.glsl);
+                                if (result.geometryEnabled) Dump(name + ".geom", result.geometry.glsl);
+                                if (result.tessellated) {
+                                    Dump(name + ".tesc", result.tessControl.glsl);
+                                    Dump(name + ".tese", result.tessEvaluation.glsl);
+                                }
                             }
                             continue;
                         }
@@ -530,5 +587,9 @@ int main(int argc, char** argv) {
     for (const auto& [k, n] : reasons)
         std::printf(", %s %d", k.c_str(), n);
     std::printf("\n");
+    if (!ok && !bad) {
+        std::fprintf(stderr, "no enabled shader programs matched the requested filter\n");
+        return 2;
+    }
     return bad ? 1 : 0;
 }

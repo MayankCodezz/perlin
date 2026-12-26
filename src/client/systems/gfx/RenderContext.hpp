@@ -1,6 +1,7 @@
 #pragma once
 #include <functional>
 #include "render/UiPrimitives.hpp"
+#include "client/systems/gfx/AtlasGrid.hpp"
 #include "client/systems/gfx/QuadIndices.hpp"
 #include "client/systems/gfx/RenderStates.hpp"
 #include "client/systems/gfx/RenderSurface.hpp"
@@ -10,6 +11,7 @@
 #include "client/systems/gfx/SkinVertex.hpp"
 #include "client/systems/resources/TextureLoader.hpp"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -18,7 +20,14 @@
 #include <vector>
 
 namespace perlin {
+    namespace ui {
+        struct CursorLayers;
+    }
+    namespace rayvolume {
+        struct Changes;
+    }
     class Tessellator;
+    class ThreadPool;
     struct Options;
 
     struct SkyFrame {
@@ -54,11 +63,17 @@ namespace perlin {
         float color[4] = {};
         float height = 192.33f;
         double gameTicks = 0.0;
+        bool bedrock = false;
     };
 
     struct NativeHandleInfo {
         std::string api, adapter;
         uint64_t window = 0, display = 0, device = 0;
+    };
+
+    struct MeshSphere {
+        float centre[3] = {};
+        float radius = -1.0f;
     };
 
     enum class DrawMaterial : uint8_t { Auto, Entity, Particle, Weather, Cracks, Nametag };
@@ -85,6 +100,7 @@ namespace perlin {
         bool alphaWrite = true;
         bool alphaToCoverage = false;
         float overlay[4] = {0, 0, 0, 0};
+        float overlayLight[4] = {0, 0, 0, 0};
         uint8_t emissive = 0;
         uint32_t glintTexture = 0;
         float glintMatrix[4] = {1, 0, 0, 1};
@@ -92,14 +108,25 @@ namespace perlin {
         float glintStrength = 1.0f;
         bool shadowOnly = false;
         bool player = false;
+        bool packOpaqueHand = false;
         const char* entityType = nullptr;
         const char* itemName = nullptr;
         const char* blockEntity = nullptr;
         int8_t blockLight = -1, skyLight = -1;
         const int8_t* vertexLight = nullptr;
-        enum class PackKind : uint8_t { Auto, Clouds, Lightning, BeaconBeam, Line, Glowing, BlockText };
+        enum class PackKind : uint8_t {
+            Auto,
+            Clouds,
+            Lightning,
+            BeaconBeam,
+            Line,
+            Glowing,
+            BlockText,
+            ModMesh
+        };
         PackKind packKind = PackKind::Auto;
         uint32_t firstIndex = 0, indexCount = 0; // GUI/Top: zero count means entire mesh
+        float nametagOpacity = 1.0f;
     };
 
     struct FrameParams {
@@ -107,6 +134,8 @@ namespace perlin {
         float skyViewProjection[16];
         float relativeViewProjection[16]{};
         bool hasRelativeViewProjection = false;
+        bool measureFrameStages = false;
+        ThreadPool* frameWorkers = nullptr;
         float cameraPosition[3];
         float fogColor[4];
         float environmentalFogStart;
@@ -142,6 +171,8 @@ namespace perlin {
         int frameGen = 1;
         bool frameGenRequested = false;
         bool teleported = false;
+        // Prepare this frame without presenting it: the window keeps its last picture.
+        bool holdPicture = false;
         float upscaleSharpness = 0.0f;
         bool crosshair = false;
         int guiScale = 0;
@@ -154,12 +185,14 @@ namespace perlin {
         int renderDistance = 8;
         char biome[48] = "minecraft:plains";
         float thunder = 0.0f;
+        int biomePrecipitation = -1;
+        float biomeTemperature = 0.8f, biomeDownfall = 0.4f;
         float cameraNear = 0.05f, cameraFar = 1024.0f;
         float handProjection[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         int dynMode = 0;
         int dynCount = 0;
         float dynLights[8][4] = {};
-        float packSettings[32] = {};
+        float packSettings[36] = {};
         float heldLight = 0.0f;
         float playerHealth = 20.0f, playerMaxHealth = 20.0f, playerFood = 20.0f, playerAir = 300.0f,
               playerMaxAir = 300.0f;
@@ -168,6 +201,7 @@ namespace perlin {
              playerOnGround = true, playerElytra = false, playerRiding = false, playerFeetInWater = false,
              playerSwimming = false, firstPerson = true;
         float playerLook[3] = {0, 0, -1};
+        float playerVelocity[3] = {};
         float waterTile = -1.0f;
         float lavaTile = -1.0f;
         float lavaFlowTile = -1.0f;
@@ -186,15 +220,13 @@ namespace perlin {
         std::vector<std::string> values;
     };
 
-    constexpr int kAtlasPageLayers = 2048;
-    constexpr int kAtlasMaxPages = 4;
-
     class RenderContext {
     public:
         virtual ~RenderContext() = default;
 
         virtual bool Initialize(RenderSurface& surface, const Options& options) = 0;
         virtual void Shutdown() = 0;
+        virtual void SavePipelineCache() {}
         virtual bool ReloadShaders() {
             return false;
         }
@@ -204,6 +236,31 @@ namespace perlin {
             return false;
         }
         virtual void ClearJavaShaderPack() {}
+        // Shader switches without flicker: the renderer keeps showing the last world image (with
+        // the live hand and HUD on top) until the new shaders draw. BeginShaderSwitch() asks the
+        // next frame to snapshot the world; apply the switch once ShaderSwitchCaptured(), then call
+        // ShaderSwitchApplied(). EndShaderSwitch() resumes live world output.
+        virtual bool BeginShaderSwitch() {
+            return false;
+        }
+        virtual bool ShaderSwitchCaptured() const {
+            return true;
+        }
+        virtual void ShaderSwitchApplied(bool expectJavaPack) {
+            (void)expectJavaPack;
+        }
+        virtual bool ShaderSwitchHolding() const {
+            return false;
+        }
+        // Whether the shaders the switch selected are drawing complete frames.
+        virtual bool ShaderSwitchRendererReady() const {
+            return true;
+        }
+        virtual void EndShaderSwitch() {}
+        // Whether some draws are skipped because their pipelines are still compiling.
+        virtual bool PipelinesPending() const {
+            return false;
+        }
         virtual bool JavaShaderPackActive() const {
             return false;
         }
@@ -233,6 +290,12 @@ namespace perlin {
         virtual void SetJavaShaderPackDimension(const std::string&) {}
         virtual void SetBlockNameLookup(std::function<std::string(uint16_t)>) {}
         virtual void SetBlockEmissionLookup(std::function<int(uint16_t)>) {}
+        virtual bool WantsRayVolume() const {
+            return false;
+        }
+        virtual void SetRayMaterials(uint64_t, int, std::span<const uint8_t>) {}
+        virtual void SetRayVolume(const std::array<int, 3>&, uint64_t, std::span<const uint8_t>,
+                                  const rayvolume::Changes* = nullptr) {}
         virtual bool PackShadowsActive() const {
             return false;
         }
@@ -254,6 +317,9 @@ namespace perlin {
         virtual std::string RendererName() const {
             return {};
         }
+        virtual std::string ShaderStatus() const {
+            return {};
+        }
         virtual std::string GpuVendor() const {
             return {};
         }
@@ -271,7 +337,11 @@ namespace perlin {
         virtual double LastGpuMs() const {
             return -1.0;
         }
-        virtual double TakeGeneratedGpuMs() {
+        // The average of the few frames that were timed for the log, negative when there was none.
+        virtual double TakeLogGpuMs() {
+            return -1.0;
+        }
+        virtual double TakeGeneratedGpuMs(bool = false) {
             return -1.0;
         }
         struct GpuWork {
@@ -282,6 +352,7 @@ namespace perlin {
             bool nearFirst = false;
             uint32_t parallelDrawPasses = 0;
             uint64_t parallelDrawCommands = 0;
+            double beginAcquireMs = 0, selectionMs = 0, submitMs = 0, presentMs = 0;
         };
         virtual GpuWork LastGpuWork() const {
             return {};
@@ -312,19 +383,22 @@ namespace perlin {
         virtual void RequestFrameCapture(CaptureSink) {}
 
         virtual void UploadCrosshair(const Texture& image) = 0;
-        virtual void DrawHudCursor(float x, float y, float w, float h) = 0;
+        virtual void DrawHudCursor(const ui::CursorLayers& layers) = 0;
         virtual void UploadSkyTextures(const Texture& sun, const Texture& moon, const Texture& clouds) = 0;
         virtual void UploadEndSkyTexture(const Texture&) {}
         virtual void UploadCustomSkyTextures(const std::vector<Texture>&) {}
 
         virtual void UploadAtlas(const uint8_t* rgba, int tilePx, int tiles) = 0;
 
+        virtual void UploadAtlasPrefix(const uint8_t* rgba, int tilePx, int count, int) {
+            UploadAtlas(rgba, tilePx, count);
+        }
         virtual bool AppendAtlasTiles(const uint8_t*, int, int, int) {
             return false;
         }
         virtual void UploadTileFlags(const std::vector<uint8_t>&) {}
-        virtual int MaxAtlasLayers(int) const {
-            return kAtlasPageLayers;
+        virtual int MaxAtlasTiles(int) const {
+            return kAtlasPageTiles;
         }
         virtual void UpdateAtlasRegion(int tile, const uint8_t* rgba) = 0;
 
@@ -345,12 +419,16 @@ namespace perlin {
             return UiCreateMesh(vertices, vertexCount, indices, indexCount);
         }
         // Vertices are consecutive four-vertex quads with canonical single-sided winding.
-        virtual uint32_t UiCreateFrameQuadMesh(const UiVertex* vertices, uint32_t vertexCount) {
-            if (!vertices || !vertexCount || vertexCount % 4 || vertexCount / 4 > UINT32_MAX / 6)
+        // The sphere is measured once for a model whose positions stay the same.
+        virtual uint32_t UiCreateFrameQuadMesh(const UiVertex* vertices, uint32_t vertexCount,
+                                               MeshSphere* sphere = nullptr) {
+            (void)sphere;
+            if (!vertices || !vertexCount || vertexCount % kVerticesPerQuad ||
+                vertexCount / kVerticesPerQuad > UINT32_MAX / kIndicesPerQuad)
                 return 0;
-            const uint32_t count = vertexCount / 4 * 6;
+            const uint32_t count = vertexCount / kVerticesPerQuad * kIndicesPerQuad;
             std::vector<uint32_t> indices(count);
-            WriteQuadIndices(indices.data(), 0, vertexCount / 4);
+            WriteQuadIndices(indices.data(), 0, vertexCount / kVerticesPerQuad);
             return UiCreateFrameMesh(vertices, vertexCount, indices.data(), count);
         }
         virtual bool UiUpdateMesh(uint32_t, const UiVertex*, uint32_t, const uint32_t*, uint32_t) {

@@ -1,6 +1,12 @@
 #include "network/java/JavaLegacyText.hpp"
+#include "client/systems/multiplayer/java/GameSession.hpp"
+#include "client/systems/player/Interaction.hpp"
 #include <algorithm>
+#include <tuple>
 #include "client/screen/screens/HudScreen.hpp"
+#include "client/systems/attachable/AnimationStyle.hpp"
+#include "client/systems/diagnostics/FrameProfiler.hpp"
+#include "client/ui/ItemTooltip.hpp"
 #include "client/systems/multiplayer/HudItemConvert.hpp"
 #include "client/systems/sprites/ItemData.hpp"
 #include "client/ui/HudFeed.hpp"
@@ -9,8 +15,9 @@
 #include "client/ui/GuiViewport.hpp"
 #include "util/Clock.hpp"
 #include "util/Paths.hpp"
-#include "client/systems/sprites/PerlinBadge.hpp"
+#include "client/systems/sprites/ClientBadge.hpp"
 #include "client/systems/resources/Brand.hpp"
+#include "client/systems/player/LocalPlayer.hpp"
 #include "util/Env.hpp"
 #include "util/Log.hpp"
 
@@ -18,58 +25,57 @@ namespace perlin::screen {
     using detail::Clock;
 
     namespace {
-        void PreviewHotbar(ui::HudState& s, int slot) {
-            static const struct {
-                const char* name;
-                int count;
-                int maxDamage;
-                int aux;
-            } kItems[9] = {{"minecraft:diamond_sword", 1, 1561, 120},
-                           {"minecraft:grass_block", 64, 0, 0},
-                           {"minecraft:oak_planks", 12, 0, 0},
-                           {"minecraft:torch", 33, 0, 0},
-                           {"minecraft:apple", 5, 0, 0},
-                           {"minecraft:cooked_beef", 2, 0, 0},
-                           {"minecraft:iron_pickaxe", 1, 250, 40},
-                           {"minecraft:oak_log", 20, 0, 0},
-                           {"minecraft:bucket", 1, 0, 0}};
-            const bool enchanted = PERLIN_ENV("PERLIN_PREVIEW_ENCHANT") != nullptr;
-            for (int i = 0; i < 9; i++) {
-                ui::HudItem& item = s.hotbar[i];
-                item = {};
-                item.name = kItems[i].name;
-                item.count = kItems[i].count;
-                item.maxDamage = kItems[i].maxDamage;
-                item.aux = kItems[i].aux;
-                item.enchanted = enchanted;
-                if (enchanted)
-                    item.enchants = {{9, 3}, {12, 2}, {17, 3}, {26, 1}};
-                item.nbtTags = 2;
-            }
-            if (const char* name = PERLIN_ENV("PERLIN_PREVIEW_ITEM")) {
-                ui::HudItem& item = s.hotbar[std::clamp(slot, 0, 8)];
-                item.name = name;
-                item.count = 1;
-                item.maxDamage = item.aux = 0;
-            }
-            if (const char* list = PERLIN_ENV("PERLIN_PREVIEW_ITEMS")) {
-                const std::string all = list;
-                size_t at = 0;
-                for (int i = 0; i < 9 && at <= all.size(); i++) {
-                    const size_t comma = std::min(all.find(',', at), all.size());
-                    ui::HudItem& item = s.hotbar[i];
-                    item = {};
-                    item.name = all.substr(at, comma - at);
-                    item.count = 1;
-                    if (const char* dye = PERLIN_ENV("PERLIN_PREVIEW_DYE")) {
-                        item.hasColor = true;
-                        item.color = static_cast<int32_t>(std::strtoul(dye, nullptr, 16));
-                    }
-                    at = comma + 1;
-                }
-            }
-            if (PERLIN_ENV("PERLIN_PREVIEW_EMPTYHAND"))
-                s.hotbar[slot] = {};
+        bool NameLess(const session::TabPlayer& a, const session::TabPlayer& b) {
+            const auto lower = [](unsigned char c) {
+                return std::tolower(c);
+            };
+            return std::ranges::lexicographical_compare(a.name, b.name, {}, lower, lower);
+        }
+
+        using TabPlayers = std::vector<session::TabPlayer>;
+
+        struct HudParts {
+            TabPlayers (*tabPlayers)(GameSession& live, ui::HudState& s);
+            std::string (*heldName)(int rarity, bool customNamed, const std::string& name);
+            bool drawsBossBars;
+            bool sidebarNeedsPack;
+            bool showsHeldMap;
+        };
+
+        const HudParts bedrockParts{
+            .tabPlayers =
+                [](GameSession& live, ui::HudState&) {
+                    auto players = live.ServerUi().PlayerList();
+                    std::ranges::stable_sort(players, NameLess);
+                    return players;
+                },
+            .heldName = ui::RarityItemName,
+            .drawsBossBars = true,
+            .sidebarNeedsPack = true,
+            .showsHeldMap = false,
+        };
+
+        // The server layer draws the Java boss bars.
+        const HudParts javaParts{
+            .tabPlayers =
+                [](GameSession& live, ui::HudState& s) {
+                    std::tie(s.tabHeader, s.tabFooter) = java::Of(live).javaWorld.TabDecoration();
+                    auto players = java::Of(live).javaWorld.TabPlayers();
+                    if (players.size() > 80)
+                        players.resize(80);
+                    return players;
+                },
+            .heldName =
+                [](int rarity, bool, const std::string& name) {
+                    return java::LegacyDisplayText(ui::RarityItemName(rarity, false, name));
+                },
+            .drawsBossBars = false,
+            .sidebarNeedsPack = false,
+            .showsHeldMap = true,
+        };
+
+        const HudParts& PartsOf(ui::HudStyle style) {
+            return style == ui::HudStyle::Java ? javaParts : bedrockParts;
         }
 
         void PreviewScreenAnimation(ui::HudState& s) {
@@ -84,7 +90,7 @@ namespace perlin::screen {
             if (t >= 1.0)
                 return;
             s.screenAnimation =
-                std::string(anim) == "totem" ? GameSession::kTotemScreenAnimation : std::atoi(anim);
+                std::string(anim) == "totem" ? session::ScreenAnimation::kTotem : std::atoi(anim);
             s.screenAnimationT = static_cast<float>(t);
         }
 
@@ -94,7 +100,6 @@ namespace perlin::screen {
                 return;
             s.tabOpen = true;
             s.tabEntries.clear();
-            s.javaTab = false;
             s.tabHeader.clear();
             s.tabFooter.clear();
             assets.SetHead("preview", ui::DefaultHeadTexture());
@@ -135,25 +140,18 @@ namespace perlin::screen {
             s.effects.push_back({19, 0, 600, false});
             s.effects.push_back({2, 2, 90, false});
         }
-
-        std::string LowerAscii(std::string v) {
-            std::ranges::transform(v, v.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            return v;
-        }
     }
 
     HudScreen::HudScreen(Deps d)
         : uiAssets(d.uiAssets), headUnderwater(d.headUnderwater), hudAnim(d.hudAnim), options(d.options),
           inputManager(d.inputManager), hud(d.hud), hudState(d.hudState), camera(d.camera), loop(d.loop),
-          hudPartial(d.hudPartial), previewSlot(d.previewSlot), chat(d.chat), form(d.form),
-          inventory(d.inventory), pause(d.pause), session(d.session),
-          applyModSlotOverlays(std::move(d.applyModSlotOverlays)), applyModHud(std::move(d.applyModHud)),
-          worldCovered(std::move(d.worldCovered)), replayHidesHud(std::move(d.replayHidesHud)),
-          renderer(d.renderer), levelRenderer(d.levelRenderer), entityRenderer(d.entityRenderer),
-          dollSelf(d.dollSelf), screens(d.screens), replayCtl(d.replayCtl),
-          drawModTint(std::move(d.drawModTint)), drawModGfx(std::move(d.drawModGfx)) {}
+          hudPartial(d.hudPartial), player(d.player), chat(d.chat), form(d.form), inventory(d.inventory),
+          pause(d.pause), applyModSlotOverlays(std::move(d.applyModSlotOverlays)),
+          applyModHud(std::move(d.applyModHud)), worldCovered(std::move(d.worldCovered)),
+          replayHidesHud(std::move(d.replayHidesHud)), renderer(d.renderer), levelRenderer(d.levelRenderer),
+          entityRenderer(d.entityRenderer), dollSelf(d.dollSelf), screens(d.screens), replayCtl(d.replayCtl),
+          drawModTint(std::move(d.drawModTint)), drawModGfx(std::move(d.drawModGfx)),
+          describeOwnPlayer(std::move(d.describeOwnPlayer)), aimHit(d.aimHit) {}
 
     void HudScreen::FillHudChat(ui::HudState& s) {
         ui::ChatLog::Layout layout = ui::ChatLayoutFor(options.chat);
@@ -161,9 +159,9 @@ namespace perlin::screen {
             layout.width =
                 std::min(layout.width, std::max(40, static_cast<int>((lastGuiW - 8) / layout.scale)));
         if (hud)
-            chat.SetVisibilityExpressions(hud->ChatVisibilityExpressions());
+            chat.SetChatPresentation(hud->ChatVisibilityExpressions(), hud->ChatRows(chat.IsOpen()));
         else
-            chat.SetVisibilityExpressions({});
+            chat.SetChatPresentation({});
         chat.SetLayout(layout);
         chat.Fill(s, hudAnim.ticks, detail::MsNow(), pause.IsOpen() && pause.OnChatSettings());
         // While typing, the full list stands above the input bar at the bottom as usual; top
@@ -174,43 +172,13 @@ namespace perlin::screen {
         s.chatBelowDoll = options.paperDoll;
     }
 
-    void HudScreen::FillHudSidebar(ui::HudState& s, GameSession* live, bool preview) {
-        s.sidebarVisible = false;
-        s.javaSidebar = live && live->IsJava();
-        s.sidebarTitle.clear();
-        s.sidebar.clear();
-        if (live) {
-            const auto snapshot = live->ScoreboardSnapshot();
-            const auto& sb = *snapshot;
-            s.sidebarVisible = sb.visible;
-            if (sb.visible) {
-                s.sidebarTitle = sb.title;
-                for (const auto& r : sb.rows)
-                    s.sidebar.push_back({r.name, r.score});
-            }
-        } else if (preview && PERLIN_ENV("PERLIN_PREVIEW_SCOREBOARD")) {
-            s.sidebarVisible = true;
-            s.sidebarTitle = "\xC2\xA7"
-                             "e\xC2\xA7"
-                             "lPERLIN";
-            s.sidebar = {{"Kills", 12},
-                         {"Deaths", 3},
-                         {"\xC2\xA7"
-                          "aCoins",
-                          450}};
-        }
-    }
-
     void HudScreen::FillPreviewHud(ui::HudState& s) {
         s.health = 20.0f;
         s.food = 20;
         s.xpProgress = 0.55f;
         s.xpLevel = 7;
-        s.armor = 0;
-        s.selectedSlot = previewSlot;
-        PreviewHotbar(s, previewSlot);
+        FillHudInventory(s, nullptr);
         s.burning = PERLIN_ENV("PERLIN_PREVIEW_FIRE") != nullptr;
-        s.fireFrame = static_cast<int>(s.tick % 32);
         PreviewScreenAnimation(s);
         PreviewTabList(uiAssets, s);
         if (const char* n = PERLIN_ENV("PERLIN_PREVIEW_ITEMNAME")) {
@@ -223,7 +191,7 @@ namespace perlin::screen {
     }
 
     void HudScreen::FillHudVitals(ui::HudState& s, GameSession& live) {
-        const auto vitals = live.GetVitals();
+        const auto vitals = live.Player().VitalsAt(live.Movement().LastAuthTick());
         s.mode = ui::GameModeFromProtocol(live.GameType());
         s.health = vitals.health;
         s.maxHealth = std::max(1.0f, vitals.maxHealth);
@@ -234,7 +202,6 @@ namespace perlin::screen {
         s.xpProgress = vitals.xpProgress;
         s.air = vitals.air;
         s.burning = vitals.onFire && s.mode != ui::GameMode::Spectator;
-        s.fireFrame = static_cast<int>(s.tick % 32);
         s.maxAir = std::max(1, vitals.maxAir);
         s.poison = vitals.poison;
         s.hardcore = live.World().Hardcore();
@@ -244,12 +211,12 @@ namespace perlin::screen {
         s.healthBlinkUntil = hudAnim.blinkUntil;
         s.displayHealth = static_cast<float>(hudAnim.displayHealth);
         s.effects.clear();
-        for (const auto& e : live.GetEffects())
+        for (const auto& e : live.Player().EffectsAt(live.Movement().LastAuthTick()))
             s.effects.push_back({e.id, e.amplifier, e.ticks, e.ambient});
     }
 
     void HudScreen::FillHudScreenAnimation(ui::HudState& s, GameSession& live) {
-        if (auto next = live.TakeScreenAnimation(); next.effect >= 0)
+        if (auto next = live.World().TakeScreenAnimation(); next.effect >= 0)
             screenAnimation = next;
         if (screenAnimation.effect < 0)
             return;
@@ -264,17 +231,21 @@ namespace perlin::screen {
         s.screenAnimationT = t;
     }
 
-    void HudScreen::FillHudInventory(ui::HudState& s, GameSession& live) {
-        const auto inv = live.GetEquipment();
-        s.selectedSlot = std::clamp(inv.selected, 0, 8);
-        for (int i = 0; i < 9; i++)
-            s.hotbar[i] = ToHudItem(inv.hotbar[i]);
-        s.offhand = options.hand.showOffhand || OffhandExperiment() ? ToHudItem(inv.offhand) : ui::HudItem{};
+    void HudScreen::FillHudInventory(ui::HudState& s, GameSession* live) {
+        const Equipment& equipment = player.Equipped();
+        s.selectedSlot = equipment.selected;
+        for (size_t i = 0; i < equipment.hotbar.size(); ++i) {
+            const ui::HudItem& item = equipment.hotbar[i];
+            s.hotbar[i] = item;
+            s.hotbarCooldown[i] = live && !item.Empty() ? live->Cooldowns().Progress(item.name) : 0.0f;
+        }
+        const bool showsOffhand = options.hand.showOffhand || (live && live->CanUseOffhand());
+        s.offhand = showsOffhand ? equipment.offhand : ui::HudItem{};
         s.offhandRight = options.hand.leftHanded;
         int armor = 0;
-        for (int i = 0; i < 4; i++) {
-            s.armorItems[i] = ToHudItem(inv.armor[i]);
-            armor += ui::ArmorPoints(inv.armor[i].name);
+        for (size_t i = 0; i < equipment.armor.size(); ++i) {
+            s.armorItems[i] = equipment.armor[i];
+            armor += ui::ArmorPoints(equipment.armor[i].name);
         }
         s.armor = std::min(20, armor);
     }
@@ -284,7 +255,7 @@ namespace perlin::screen {
         s.locatorActive = false;
         const ui::LocatorView view{camera.x, camera.y, camera.z, camera.yaw, camera.pitch, camera.fov};
         std::unordered_set<int64_t> waypointActors;
-        for (const GameSession::LocatorWaypoint& wp : live.ServerUi().LocatorWaypoints()) {
+        for (const session::LocatorWaypoint& wp : live.ServerUi().LocatorWaypoints()) {
             if (wp.hasActor)
                 waypointActors.insert(wp.actorId);
             if (!wp.visible)
@@ -325,7 +296,7 @@ namespace perlin::screen {
             // Use a known player UUID for the existing locator color palette.
             // Location packets remain useful before the corresponding actor loads.
             marker->color = 0xFFFFFF;
-            const auto player = std::ranges::find(players, id, &GameSession::TabPlayer::uid);
+            const auto player = std::ranges::find(players, id, &session::TabPlayer::uid);
             if (player != players.end() && player->uuid.size() == 32) {
                 const auto hex = [](char c) -> uint8_t {
                     return static_cast<uint8_t>(c >= '0' && c <= '9' ? c - '0' : c - 'a' + 10);
@@ -345,7 +316,6 @@ namespace perlin::screen {
             pause.players = false;
         s.tabOpen = inputManager.IsDown(Action::PlayerList) && !inputManager.Blocked();
         s.tabEntries.clear();
-        s.javaTab = live.IsJava();
         s.tabHeader.clear();
         s.tabFooter.clear();
         if (!s.tabOpen)
@@ -357,19 +327,7 @@ namespace perlin::screen {
             if (!assets.HasHead(badgeKey))
                 assets.SetHead(badgeKey, ui::PerlinBadgeSource());
         }
-        auto players = s.javaTab ? live.javaWorld.TabPlayers() : live.ServerUi().PlayerList();
-        if (s.javaTab) {
-            if (players.size() > 80)
-                players.resize(80);
-            auto decoration = live.javaWorld.TabDecoration();
-            s.tabHeader = std::move(decoration.first);
-            s.tabFooter = std::move(decoration.second);
-        } else {
-            std::ranges::stable_sort(players, {}, [](const GameSession::TabPlayer& p) {
-                return LowerAscii(p.name);
-            });
-        }
-        for (const GameSession::TabPlayer& p : players) {
+        for (const session::TabPlayer& p : PartsOf(s.style).tabPlayers(live, s)) {
             std::string key = "default";
             if (p.skin && ui::SkinHasHead(p.skin->skinWidth, p.skin->skinHeight)) {
                 key = p.uuid + ":" + std::to_string(p.skin->serial);
@@ -378,15 +336,16 @@ namespace perlin::screen {
             } else if (!assets.HasHead(key)) {
                 assets.SetHead(key, ui::DefaultHeadTexture());
             }
-            const bool perlinUser =
-                (p.skin && brand::IsPerlinSkinId(p.skin->skinId)) || p.name == live.PlayerName();
-            s.tabEntries.push_back({s.javaTab ? p.javaDisplayName.value_or(p.name) : p.name, key,
+            const bool perlinUser = p.name == live.Connection().playerName
+                                        ? options.showPerlinBadge
+                                        : p.skin && brand::IsPerlinSkinId(p.skin->skinId);
+            s.tabEntries.push_back({p.javaDisplayName.value_or(p.name), key,
                                     perlinUser ? badgeKey : std::string(), p.javaLatency,
-                                    s.javaTab && p.javaGameMode == 3});
+                                    p.javaGameMode == 3});
         }
     }
 
-    void HudScreen::FillHudHeldName(ui::HudState& s, bool javaEdition) {
+    void HudScreen::FillHudHeldName(ui::HudState& s) {
         const ui::HudItem& held = s.hotbar[s.selectedSlot];
         if (held.Empty() || hudAnim.toolTimer <= 0 || s.mode == ui::GameMode::Spectator) {
             s.itemName.clear();
@@ -398,28 +357,31 @@ namespace perlin::screen {
                                                : std::string_view(held.name);
         const bool customNamed = !held.customName.empty();
         const std::string display = customNamed ? held.customName : uiAssets.ItemName(held.name, held.aux);
-        s.itemName = ui::RarityItemName(ui::ItemRarity(shortName, held.enchanted),
-                                        customNamed && !javaEdition, display);
-        if (javaEdition)
-            s.itemName = java::LegacyDisplayText(s.itemName);
+        s.itemName =
+            PartsOf(s.style).heldName(ui::ItemRarity(shortName, held.enchanted), customNamed, display);
         s.itemNameAlpha = ui::ItemNameAlpha(hudAnim.toolTimer);
         s.itemNameSerial = hudAnim.toolSerial;
     }
 
     void HudScreen::FillHudTitleText(ui::HudState& s, GameSession& live) {
-        const auto text = live.GetTitleText();
-        const auto now = GameSession::TitleText::Clock::now();
+        const auto text = live.ServerUi().CurrentTitle();
+        const auto now = TitleTextState::Clock::now();
         const double actionRemaining = text.ActionRemaining(now);
         const double titleRemaining = text.TitleRemaining(now);
         const int actionTicks = static_cast<int>(std::ceil(actionRemaining));
         const int titleTicks = static_cast<int>(std::ceil(titleRemaining));
         s.actionBar = actionTicks > 0 ? text.actionBar : std::string{};
         s.actionBarSerial = text.actionSerial;
-        s.actionBarAge = actionTicks > 0 ? GameSession::TitleText::Elapsed(text.actionAt, now) / 20.0 : 0.0;
+        s.actionBarAge = actionTicks > 0 ? TitleTextState::Elapsed(text.actionAt, now) / 20.0 : 0.0;
         s.actionBarAlpha = ui::ActionBarAlpha(actionTicks, static_cast<float>(actionTicks - actionRemaining));
+        s.tipText = text.tip;
+        s.tipVisible = text.TipRemaining(now) > 0;
+        s.tipSerial = text.tipSerial;
+        s.tipAge = s.tipVisible ? TitleTextState::Elapsed(text.tipAt, now) / 20.0 : 0.0;
         s.title = titleTicks > 0 ? text.title : std::string{};
+        s.recentTitles = text.recentTitles;
         s.titleSerial = text.titleSerial;
-        s.titleAge = titleTicks > 0 ? GameSession::TitleText::Elapsed(text.titleAt, now) / 20.0 : 0.0;
+        s.titleAge = titleTicks > 0 ? TitleTextState::Elapsed(text.titleAt, now) / 20.0 : 0.0;
         s.titleFadeIn = text.fadeIn;
         s.titleStay = text.stay;
         s.titleFadeOut = text.fadeOut;
@@ -433,7 +395,7 @@ namespace perlin::screen {
             pickNoticeTicks = 0;
             return;
         }
-        if (live.TakePickItemNotice(pickNotice)) {
+        if (live.ServerUi().guiData.TakeNotice(pickNotice)) {
             // Presentation uses Perlin's existing item-text animation. The
             // producer's two-second availability window is tracked separately.
             pickNoticeTicks = 40;
@@ -447,14 +409,16 @@ namespace perlin::screen {
     }
 
     void HudScreen::FillHudState(ui::HudState& s, GameSession* live, bool preview) {
+        s.style = live ? live->Rules().hud : ui::HudStyle::Bedrock;
         s.screenAnimation = -1;
         s.screenAnimationT = 0;
         s.javaAttackIndicator = -1;
+        s.javaHotbarAttack = -1;
         if (!live)
             screenAnimation = {};
         applyModSlotOverlays(s);
         s.visible = options.showHud && (live || preview) && !(replayHidesHud()) && !form.IsOpen() &&
-                    !inventory.IsOpen() && !worldCovered();
+                    !inventory.IsOpen() && !worldCovered(); // the emote wheel shows the HUD, as chat does
         s.tick = preview ? static_cast<uint64_t>(
                                std::chrono::duration<double>(Clock::now().time_since_epoch()).count() * 20.0)
                          : hudAnim.ticks;
@@ -464,8 +428,6 @@ namespace perlin::screen {
             s.chatLines.clear();
             s.chatOpen = false;
         }
-        if (!live)
-            FillHudSidebar(s, live, preview);
         if (preview) {
             FillPreviewHud(s);
             return;
@@ -473,20 +435,41 @@ namespace perlin::screen {
         if (!live)
             return;
         FillHudVitals(s, *live);
-        if (live->IsJava1122() && s.visible && s.mode != ui::GameMode::Spectator &&
-            camera.mode == PerspectiveMode::FirstPerson && !screens.AnyCoveringOpen() &&
-            !replayCtl.Playing() && !inputManager.Raw().TouchInteract()) {
-            const float strength = live->javaPlayer.AttackStrength(.5f);
-            if (strength < 1.0f)
-                s.javaAttackIndicator = std::clamp(static_cast<int>(strength * 17.0f), 0, 16);
+        s.aimsAtEntity = aimHit && aimHit->kind == AimHit::Kind::Entity;
+        ui::SetTooltipJavaProtocol(s.style == ui::HudStyle::Java ? live->Connection().Protocol() : 0);
+        const bool attackIndicator = live->Rules().attackCooldown;
+        // GuiIngame.renderHotbar / Gui.renderHotbar: drawn with the hotbar in any perspective
+        // while the strength (partial tick 0) is below 1.
+        if (attackIndicator && options.attackIndicator == "hotbar" && s.visible &&
+            s.mode != ui::GameMode::Spectator && !replayCtl.Playing()) {
+            const float strength = java::Of(*live).javaPlayer.AttackStrength(0.f);
+            if (strength < 1.f)
+                s.javaHotbarAttack = std::clamp(static_cast<int>(strength * 19.f), 0, 18);
+        }
+        if (attackIndicator && options.attackIndicator == "crosshair" && s.visible &&
+            s.mode != ui::GameMode::Spectator && camera.mode == PerspectiveMode::FirstPerson &&
+            !screens.AnyCoveringOpen() && !replayCtl.Playing() && !inputManager.Raw().TouchInteract()) {
+            bool slowAttack = false;
+            const float strength = java::Of(*live).javaPlayer.AttackStrength(0.f, &slowAttack);
+            bool living = false;
+            if (slowAttack && strength >= 1.f && aimHit && aimHit->kind == AimHit::Kind::Entity) {
+                entity::Entity target;
+                if (live->Entities().Find(aimHit->entity, target)) {
+                    living = !target.spectator && target.health != 0 &&
+                             (target.isPlayer || target.health > 0 ||
+                              target.attributes.contains("minecraft:health") ||
+                              target.type == "minecraft:armor_stand");
+                }
+            }
+            s.javaAttackIndicator = ui::AttackIndicator(strength, slowAttack, living);
         }
         FillHudScreenAnimation(s, *live);
         if (worldCovered())
             s.screenAnimation = -1;
-        FillHudInventory(s, *live);
+        FillHudInventory(s, live);
         FillHudLocator(s, *live);
         FillHudTabList(s, *live);
-        FillHudHeldName(s, live->IsJava());
+        FillHudHeldName(s);
         FillHudPickNotice(s, *live);
         FillHudTitleText(s, *live);
         s.paperDoll = options.paperDoll && (PaperDollActive(*live) || options.paperDollAlways);
@@ -495,8 +478,6 @@ namespace perlin::screen {
     void HudScreen::TickHud() {
         if (pickNoticeTicks > 0)
             --pickNoticeTicks;
-        if (session)
-            session->TickServerGui();
         ui::HudAnimation& a = hudAnim;
         a.ticks++;
         const int tick = static_cast<int>(a.ticks);
@@ -521,7 +502,7 @@ namespace perlin::screen {
         }
         a.lastHealth = health;
 
-        const ui::HudItem& held = s.hotbar[std::clamp(s.selectedSlot, 0, 8)];
+        const ui::HudItem& held = s.hotbar[s.selectedSlot];
         if (held.Empty()) {
             a.toolTimer = 0;
         } else if (!a.lastTool.Empty() && a.lastTool.name == held.name &&
@@ -536,29 +517,31 @@ namespace perlin::screen {
     }
 
     void HudScreen::FillFrameHud(FrameContext& f) {
+        frame::ProfileScope profile(frame::Profiler::HudState);
         auto& live = f.live;
         auto& preview = loop->preview;
-        if (hud)
-            hud->SetJavaStyle(true);
         FillHudState(hudState, live, preview);
         hudState.bossBars.clear();
-        if (live && !live->IsJava()) // Java boss bars are drawn by the server layer
+        const HudParts& parts = PartsOf(hudState.style);
+        if (live && parts.drawsBossBars)
             for (const auto& b : live->BossBars()) {
                 if (hudState.bossBars.size() == 8)
                     break;
                 hudState.bossBars.push_back({b.title, b.progress, b.color, b.overlay});
             }
         hudState.sidebarVisible = false;
-        hudState.javaSidebar = live && live->IsJava();
-        hudState.sidebar.clear();
+        if (!live)
+            hudState.sidebar.clear();
         if (live) {
             const auto snapshot = live->ScoreboardSnapshot();
             const auto& sb = *snapshot;
             hudState.sidebarVisible = sb.visible && !pause.IsOpen() && hud &&
-                                      (hudState.javaSidebar || hud->Overrides("scoreboard"));
+                                      (!parts.sidebarNeedsPack || hud->Overrides("scoreboard"));
             hudState.sidebarTitle = sb.title;
+            hudState.sidebar.resize(sb.rows.size());
+            const size_t logLimit = PERLIN_ENV("PERLIN_SCOREBOARD_DEBUG") ? 512 : 16;
+            size_t row = 0;
             for (const auto& r : sb.rows) {
-                const size_t logLimit = PERLIN_ENV("PERLIN_SCOREBOARD_DEBUG") ? 512 : 16;
                 if (logged.size() < logLimit && logged.insert(r.name).second) {
                     std::string shown;
                     for (unsigned char c : r.name)
@@ -571,7 +554,9 @@ namespace perlin::screen {
                         }
                     Log("scoreboard", "sidebar row \"{}\" score {}", shown, r.score);
                 }
-                hudState.sidebar.push_back({r.name, r.score});
+                auto& dest = hudState.sidebar[row++];
+                dest.name = r.name;
+                dest.score = r.score;
             }
         }
         applyModHud(hudState);
@@ -581,8 +566,8 @@ namespace perlin::screen {
         auto& frameStart = f.frameStart;
         auto& startedAt = loop->startedAt;
         const double nowSeconds = std::chrono::duration<double>(frameStart - startedAt).count();
-        const std::string vanillaRoot = options.bedrockSamplesDir + "/repo/resource_pack";
         if (nowSeconds >= hudRetry && (!hud || hudBootstrap)) {
+            const std::string vanillaRoot = options.bedrockSamplesDir + "/repo/resource_pack";
             hudRetry = nowSeconds + 2.0;
             const bool vanillaUi = std::filesystem::exists(vanillaRoot + "/ui/hud_screen.json") &&
                                    !assets::Busy(assets::Samples());
@@ -594,9 +579,8 @@ namespace perlin::screen {
                 if (vanillaUi)
                     uiAssets.Configure(vanillaRoot, &levelRenderer->Blocks());
                 auto candidate = std::make_unique<ui::Hud>();
-                candidate->SetJavaStyle(true);
                 if (candidate->Initialize(*renderer, vanillaRoot, paths::DataDir(), !vanillaUi)) {
-                    candidate->Overlay().SetImageSource(ui::FormImageBytes);
+                    candidate->Overlay().SetImageSource(ui::LoadFormImage);
                     hudBootstrap = !candidate->HasLevelUi();
                     hud = std::move(candidate);
                 } else {
@@ -612,12 +596,12 @@ namespace perlin::screen {
             return false;
         }
         const entity::Entity& self = *dollSelf;
-        const auto pieces = live.GetArmor();
         uint64_t armor = 1469598103934665603ull;
-        for (const auto& piece : pieces) {
+        for (const auto& piece : player.Equipped().armor) {
             for (const char c : piece.name)
                 armor = (armor ^ static_cast<uint8_t>(c)) * 1099511628211ull;
-            armor = (armor ^ static_cast<uint64_t>(piece.aux + 1)) * 1099511628211ull;
+            armor =
+                (armor ^ static_cast<uint64_t>(piece.maxDamage > 0 ? 1 : piece.aux + 1)) * 1099511628211ull;
         }
         const auto now = std::chrono::steady_clock::now();
         const double elapsed =
@@ -639,40 +623,151 @@ namespace perlin::screen {
         return paperDollTimer.remaining > 0.0;
     }
 
+    entity::EntityRenderer::FrameIn HudScreen::dollFrame(const FrameContext& f,
+                                                         const glm::dvec3& camera) const {
+        entity::EntityRenderer::FrameIn in;
+        in.bedrockAnimations = options.bedrockAnimations;
+        in.bedrockStyle = options.BedrockRendering();
+        in.damageTint = options.entityDamageTint;
+        in.time = std::chrono::duration<double>(f.frameStart - loop->startedAt).count();
+        in.dt = f.dt;
+        in.firstPerson = false;
+        in.capePhysics = options.capePhysics == "shoulder" ? 2 : options.capePhysics == "off" ? 0 : 1;
+        in.ownLeftHanded = options.hand.leftHanded;
+        in.camera = camera;
+        if (!anim::ClassicThirdPerson(options.bedrockAnimations) && describeOwnPlayer)
+            describeOwnPlayer(f, in);
+        return in;
+    }
+
+    float HudScreen::dollLift(const entity::Entity& doll) const {
+        const bool lying = doll.Has(entity::flag::Swimming) && !doll.Has(entity::flag::Gliding);
+        return lying && !anim::ClassicThirdPerson(options.bedrockAnimations) ? 20.0f : 0.0f;
+    }
+
     void HudScreen::DrawPaperDoll(FrameContext& f, int fbW, int fbH) {
-        if (!hudState.paperDoll || !hudState.visible || !dollSelf || !hud || screens.AnyCoveringOpen() ||
-            pause.IsOpen() || hudState.mode == ui::GameMode::Spectator)
+        if (!hudState.visible || !dollSelf || !hud || screens.AnyCoveringOpen() || pause.IsOpen() ||
+            hudState.mode == ui::GameMode::Spectator)
+            return;
+        // The paper doll follows its own options only: emoting never brings it up (in first
+        // person it used to appear to preview the emote, even with the paper doll turned off).
+        if (!hudState.paperDoll)
             return;
         const auto [scale, guiW, guiH] = ui::OverlayViewport(*hud, fbW, fbH);
-        // The vanilla HUD control animates its position. Keep the actual doll anchored
-        // instead, and make the former 135% scale the new 100% baseline.
-        const float requested = 22.f * std::clamp(options.paperDollScale, .5f, 2.5f);
-        const float block =
-            std::min({requested, std::max(1.f, (guiW - 4.f) / 1.2f), std::max(1.f, (guiH - 4.f) / 2.05f)});
-        const float cx = 3.f + block * .55f, feetY = 3.f + block * 2.05f;
-        entity::Entity doll = *dollSelf;
-        doll.runtimeId = 0xFFFFFFFFFFFF0004ull;
-        doll.isSelf = true;
-        entity::EntityRenderer::FrameIn din;
-        din.bedrockAnimations = options.bedrockAnimations;
-        din.time = std::chrono::duration<double>(f.frameStart - loop->startedAt).count();
-        din.dt = f.dt;
-        din.firstPerson = false;
-        din.capePhysics = options.capePhysics == "shoulder" ? 2 : options.capePhysics == "off" ? 0 : 1;
-        din.ownLeftHanded = options.hand.leftHanded;
-        din.camera = doll.pos;
+        const auto placement = ui::PlacePaperDoll(guiW, guiH, scale, options.paperDollScale);
+        const entity::Entity& doll = *dollSelf;
+        const auto din = dollFrame(f, doll.pos);
         const int clip[4] = {0, 0, fbW, fbH};
-        entityRenderer.RenderDoll(doll, din, cx * scale, feetY * scale, block * scale, clip, 22.5f, true);
+        entityRenderer.RenderDoll(doll, din, placement.centerX, placement.feetY, placement.pixelsPerBlock,
+                                  clip, 22.5f, true);
+    }
+
+    void HudScreen::DrawPackPlayer(FrameContext& f, int fbW, int fbH) {
+        const bool container = inventory.IsOpen() && inventory.jsonPanel;
+        if (!form.IsOpen() && !container)
+            return;
+        const float mouseX = container ? inventory.mouseX : form.mouseX,
+                    mouseY = container ? inventory.mouseY : form.mouseY;
+        const bool held = container ? inventory.leftDown : form.leftDown;
+        const auto previews = hud->Overlay().OverlayModels();
+        const auto local = std::ranges::find_if(previews, [](const auto& model) {
+            return !model.actorId;
+        });
+        if (local == previews.end() || !local->turnsWithDrag)
+            previewTurn = {};
+        if (previews.empty())
+            return;
+        const auto [scale, guiW, guiH] = ui::OverlayViewport(*hud, fbW, fbH);
+        const auto pixels = [scale](float units) {
+            return static_cast<int>(std::lround(units * static_cast<float>(scale)));
+        };
+        const auto clipRect = [&](const ui::UiBackend::ModelPreview& model) {
+            return std::array{pixels(model.clipLeft), pixels(model.clipTop),
+                              pixels(model.clipRight - model.clipLeft),
+                              pixels(model.clipBottom - model.clipTop)};
+        };
+        const auto din = dollFrame(f, {0, 0, 0});
+        for (const auto& model : previews) {
+            if (!model.actorId || !f.live)
+                continue;
+            entity::Entity actor;
+            if (!f.live->Entities().FindUnique(*model.actorId, actor))
+                continue;
+            const auto clip = clipRect(model);
+            if (model.w <= 0 || model.h <= 0 || clip[2] <= 0 || clip[3] <= 0)
+                continue;
+            // The server provides the model's facing and pose. Use screen-space placement
+            // independently of its position in the world.
+            const float unitsPerBlock = std::min(model.w, model.h);
+            entityRenderer.RenderDoll(actor, din, (model.x + model.w * 0.5f) * scale,
+                                      (model.y + model.h) * scale, unitsPerBlock * scale, clip.data());
+        }
+        if (local == previews.end() || !dollSelf)
+            return;
+        const auto& preview = *local;
+        // The live model is as many units per block as its control is wide, looks 20 or 40 degrees
+        // per unit of angle towards the pointer, and stands with its eyes near the centre. A paper
+        // doll fills its control's height and turns slowly instead.
+        constexpr float eyesToFeet = 1.42f, dollBlocksPerHeight = 2.6f, degreesPerSecond = 45.0f;
+        constexpr float lookDistance = 40.0f, bodyDegrees = 20.0f, headDegrees = 40.0f, degreesPerUnit = 2.0f;
+        const float centerX = preview.x + preview.w * 0.5f, centerY = preview.y + preview.h * 0.5f;
+        const float unitsPerBlock =
+            preview.followsCursor ? std::min(preview.w, preview.h) : preview.h / dollBlocksPerHeight;
+        const auto clip = clipRect(preview);
+        if (unitsPerBlock <= 0 || clip[2] <= 0 || clip[3] <= 0)
+            return;
+        const double time = std::chrono::duration<double>(f.frameStart - loop->startedAt).count();
+        entity::Entity doll = *dollSelf;
+        doll.runtimeId = 0xFFFFFFFFFFFF0010ull;
+        doll.pos = {0.0, 0.0, 0.0};
+        doll.vehicleUid = 0;
+        doll.moveSerial = 1;
+        doll.isSelf = true;
+        doll.flags &= ~(entity::flag::Riding | entity::flag::Sneaking);
+        if (preview.followsCursor) {
+            const float turn = std::atan((centerX - mouseX) / lookDistance);
+            doll.yaw = turn * bodyDegrees;
+            doll.headYaw = turn * headDegrees;
+            doll.pitch = -std::atan((centerY - mouseY) / lookDistance) * bodyDegrees;
+        } else if (preview.turnsWithDrag) {
+            auto& turn = previewTurn;
+            const bool inside = std::abs(mouseX - centerX) <= preview.w * 0.5f &&
+                                std::abs(mouseY - centerY) <= preview.h * 0.5f;
+            turn.turning = held && (turn.turning || (inside && !turn.held));
+            if (turn.turning && turn.held)
+                turn.yaw = std::fmod(turn.yaw - (mouseX - turn.lastX) * degreesPerUnit, 360.0f);
+            turn.held = held;
+            turn.lastX = mouseX;
+            doll.yaw = doll.headYaw = turn.yaw;
+            doll.pitch = 0.0f;
+        } else {
+            doll.yaw = doll.headYaw = static_cast<float>(std::fmod(time * degreesPerSecond, 360.0));
+            doll.pitch = 0.0f;
+        }
+        entityRenderer.RenderDoll(doll, din, centerX * scale,
+                                  (centerY + eyesToFeet * unitsPerBlock - dollLift(doll)) * scale,
+                                  unitsPerBlock * scale, clip.data());
+    }
+
+    bool HudScreen::HeldMap::Shows(const session::MapView& map, float x, float y, float scale) const {
+        const auto same = [](const java::MapIcon& a, const java::MapIcon& b) {
+            return a.type == b.type && a.rotation == b.rotation && a.x == b.x && a.z == b.z;
+        };
+        return !vertices.empty() && left == x && top == y && pixel == scale && pixels == map.pixels &&
+               std::ranges::equal(icons, map.javaIcons, same);
     }
 
     void HudScreen::DrawJavaMap(GameSession& live, int fbW, int fbH) {
-        if (!renderer || !live.IsJava() || camera.mode != PerspectiveMode::FirstPerson ||
-            screens.AnyCoveringOpen() || worldCovered() || replayHidesHud())
+        if (!renderer || !PartsOf(hudState.style).showsHeldMap ||
+            camera.mode != PerspectiveMode::FirstPerson || screens.AnyCoveringOpen() || worldCovered() ||
+            replayHidesHud())
             return;
-        const auto& held = hudState.hotbar[std::clamp(hudState.selectedSlot, 0, 8)];
-        if (held.name != "minecraft:filled_map" || held.Empty())
+        const auto& held = hudState.hotbar[hudState.selectedSlot];
+        if (held.name != "minecraft:filled_map" || held.Empty()) {
+            heldMap = {};
             return;
-        auto map = live.Map(held.aux);
+        }
+        auto map = live.ServerUi().Map(held.aux);
         if (!map || map->pixels.size() != 16384)
             return;
         // Show the live map in first person. This is a GUI plane until the Java hand/map model is ported.
@@ -680,8 +775,7 @@ namespace perlin::screen {
         if (size < 16)
             return;
         const float left = (fbW - size) * .5f, top = fbH - size - std::max(42.f, fbH * .09f);
-        std::vector<UiVertex> vertices;
-        vertices.reserve(4096);
+        auto& vertices = heldMap.vertices;
         auto quad = [&](float x0, float y0, float x1, float y1, uint32_t argb) {
             const uint32_t color =
                 (argb & 0xff00ff00u) | ((argb & 0x00ff0000u) >> 16) | ((argb & 0x000000ffu) << 16);
@@ -690,28 +784,38 @@ namespace perlin::screen {
             vertices.push_back({x1, y1, 0, color, 0, 0});
             vertices.push_back({x0, y1, 0, color, 0, 0});
         };
-        quad(left - 4, top - 4, left + size + 4, top + size + 4, 0xffd9c19cu);
-        for (int y = 0; y < 128; y++)
-            for (int x = 0; x < 128;) {
-                const uint32_t c = map->pixels[y * 128 + x];
-                int end = x + 1;
-                while (end < 128 && map->pixels[y * 128 + end] == c)
-                    ++end;
-                if (c >> 24)
-                    quad(left + x * pixel, top + y * pixel, left + end * pixel, top + (y + 1) * pixel, c);
-                x = end;
+        if (!heldMap.Shows(*map, left, top, pixel)) {
+            heldMap.left = left;
+            heldMap.top = top;
+            heldMap.pixel = pixel;
+            heldMap.pixels = map->pixels;
+            heldMap.icons = map->javaIcons;
+            heldMap.sphere = {};
+            vertices.clear();
+            quad(left - 4, top - 4, left + size + 4, top + size + 4, 0xffd9c19cu);
+            for (int y = 0; y < 128; y++)
+                for (int x = 0; x < 128;) {
+                    const uint32_t c = map->pixels[y * 128 + x];
+                    int end = x + 1;
+                    while (end < 128 && map->pixels[y * 128 + end] == c)
+                        ++end;
+                    if (c >> 24)
+                        quad(left + x * pixel, top + y * pixel, left + end * pixel, top + (y + 1) * pixel, c);
+                    x = end;
+                }
+            // Vanilla map icons have signed half-pixel coordinates around the map centre.
+            for (const auto& icon : map->javaIcons) {
+                const float x = left + (64.f + icon.x * .5f) * pixel, y = top + (64.f + icon.z * .5f) * pixel;
+                const float angle = icon.rotation * 6.28318530718f / 16.f;
+                const float dx = std::sin(angle) * 3 * pixel, dy = -std::cos(angle) * 3 * pixel;
+                const uint32_t c = icon.type == 0 ? 0xfff6f6f6u : icon.type == 1 ? 0xff5599ffu : 0xffe64a3bu;
+                quad(x - pixel, y - pixel, x + pixel, y + pixel, c);
+                quad(x + dx - pixel * .65f, y + dy - pixel * .65f, x + dx + pixel * .65f,
+                     y + dy + pixel * .65f, c);
             }
-        // Vanilla map icons have signed half-pixel coordinates around the map centre.
-        for (const auto& icon : map->javaIcons) {
-            const float x = left + (64.f + icon.x * .5f) * pixel, y = top + (64.f + icon.z * .5f) * pixel;
-            const float angle = icon.rotation * 6.28318530718f / 16.f;
-            const float dx = std::sin(angle) * 3 * pixel, dy = -std::cos(angle) * 3 * pixel;
-            const uint32_t c = icon.type == 0 ? 0xfff6f6f6u : icon.type == 1 ? 0xff5599ffu : 0xffe64a3bu;
-            quad(x - pixel, y - pixel, x + pixel, y + pixel, c);
-            quad(x + dx - pixel * .65f, y + dy - pixel * .65f, x + dx + pixel * .65f, y + dy + pixel * .65f,
-                 c);
         }
-        auto mesh = renderer->UiCreateFrameQuadMesh(vertices.data(), static_cast<uint32_t>(vertices.size()));
+        auto mesh = renderer->UiCreateFrameQuadMesh(vertices.data(), static_cast<uint32_t>(vertices.size()),
+                                                    &heldMap.sphere);
         if (mesh) {
             UiDraw draw;
             draw.mesh = mesh;
@@ -722,10 +826,7 @@ namespace perlin::screen {
     }
 
     void HudScreen::Present(FrameContext& f, int fbW, int fbH) {
-        auto& frameStart = f.frameStart;
-        auto& dt = f.dt;
         auto& live = f.live;
-        auto& startedAt = loop->startedAt;
         lastGuiW = ui::OverlayViewport(*hud, fbW, fbH).w;
         drawModTint(fbW, fbH);
         // This model belongs to the HUD player-renderer control. Render its
@@ -737,19 +838,21 @@ namespace perlin::screen {
             DrawJavaMap(*live, fbW, fbH);
         hud->Render();
         drawModGfx(fbW, fbH, false);
+        DrawPackPlayer(f, fbW, fbH);
         const bool creativeUi =
             hudState.mode == ui::GameMode::Creative || PERLIN_ENV("PERLIN_PREVIEW_CREATIVE");
-        if (inventory.IsOpen() && dollSelf && !inventory.workbench && !inventory.horse && !inventory.chest &&
-            (!creativeUi || inventory.creative.dollVisible)) {
+        if (inventory.IsOpen() && dollSelf && inventory.ShowsPlayer(creativeUi)) {
             const auto [scale, guiW, guiH] = ui::OverlayViewport(*hud, fbW, fbH);
             const bool creativeDoll = creativeUi;
-            const float px = static_cast<float>(creativeDoll ? (guiW - ui::kCreativeW) / 2
-                                                             : (guiW - ui::kInvPanelW) / 2 +
-                                                                   (inventory.book ? 77 : 0)),
+            const float px =
+                            static_cast<float>(creativeDoll ? (guiW - ui::kCreativeW) / 2
+                                                            : (guiW - ui::kInvPanelW) / 2 +
+                                                                  (inventory.book.open ? ui::kBookShift : 0)),
                         py = static_cast<float>(creativeDoll ? (guiH - ui::kCreativeH) / 2
                                                              : (guiH - ui::kInvPanelH) / 2);
             const float centerX = creativeDoll ? px + 89.0f : px + 51.0f,
                         centerY = creativeDoll ? py + 27.5f : py + 43.0f;
+            const auto din = dollFrame(f, {0, 0, 0});
             const float f = std::atan((centerX - inventory.mouseX) / 40.0f),
                         g = std::atan((centerY - inventory.mouseY) / 40.0f);
             entity::Entity doll = *dollSelf;
@@ -761,69 +864,49 @@ namespace perlin::screen {
             doll.moveSerial = 1;
             doll.isSelf = true;
             doll.flags &= ~entity::flag::Sneaking;
-            entity::EntityRenderer::FrameIn din;
-            din.bedrockAnimations = options.bedrockAnimations;
-            din.time = std::chrono::duration<double>(frameStart - startedAt).count();
-            din.dt = dt;
-            din.firstPerson = false;
-            din.capePhysics = options.capePhysics == "shoulder" ? 2 : options.capePhysics == "off" ? 0 : 1;
-            din.ownLeftHanded = options.hand.leftHanded;
-            din.camera = {0, 0, 0};
             const float dollScale = creativeDoll ? 20.0f : 30.0f;
             const int clip[4] = {static_cast<int>((creativeDoll ? px + 73 : px + 26) * scale),
                                  static_cast<int>((creativeDoll ? py + 6 : py + 8) * scale),
                                  (creativeDoll ? 32 : 49) * scale, (creativeDoll ? 43 : 70) * scale};
             entityRenderer.RenderDoll(doll, din, (creativeDoll ? px + 89.0f : px + 50.5f) * scale,
-                                      (centerY + (1.8f / 2.0f + 0.0625f) * dollScale) * scale,
+                                      (centerY + (1.8f / 2.0f + 0.0625f) * dollScale - dollLift(doll)) *
+                                          scale,
                                       dollScale * scale, clip);
         }
-        if (inventory.IsOpen() && inventory.horse && live) {
-            std::vector<entity::Entity> all;
-            live->Entities().Snapshot(all);
-            const int64_t mountRuntime = live->InventoryHorseEntity();
-            const entity::Entity* found = nullptr;
-            for (const entity::Entity& e : all)
-                if (static_cast<int64_t>(e.runtimeId) == mountRuntime ||
-                    (live->Movement().RidingUid() != 0 && e.uniqueId == live->Movement().RidingUid())) {
-                    found = &e;
-                    break;
-                }
-            if (found) {
+        if (inventory.IsOpen() && inventory.ShowsMount() && live) {
+            const int64_t mountRuntime = live->Carried().inventory.horseEntity;
+            const int64_t riding = live->Movement().RidingUid();
+            entity::Entity doll;
+            if (live->Entities().Find(static_cast<uint64_t>(mountRuntime), doll) ||
+                (riding != 0 && live->Entities().FindUnique(riding, doll))) {
                 const auto [scale, guiW, guiH] = ui::OverlayViewport(*hud, fbW, fbH);
                 const float px = static_cast<float>((guiW - ui::kInvPanelW) / 2),
                             py = static_cast<float>((guiH - ui::kInvPanelH) / 2);
-                entity::Entity doll = *found;
                 doll.runtimeId = 0xFFFFFFFFFFFF0003ull;
                 doll.pos = {0.0, 0.0, 0.0};
                 doll.vehicleUid = 0;
                 doll.flags &= ~(entity::flag::Riding | entity::flag::Sneaking);
+                const auto din = dollFrame(f, {0, 0, 0});
                 const float f = std::atan((px + 52.0f - inventory.mouseX) / 40.0f),
                             g = std::atan((py + 43.0f - inventory.mouseY) / 40.0f);
                 doll.yaw = 0.0f + f * 20.0f;
                 doll.headYaw = f * 40.0f;
                 doll.pitch = -g * 20.0f;
                 doll.moveSerial = 1;
-                entity::EntityRenderer::FrameIn din;
-                din.bedrockAnimations = options.bedrockAnimations;
-                din.time = std::chrono::duration<double>(frameStart - startedAt).count();
-                din.dt = dt;
-                din.firstPerson = false;
-                din.capePhysics = options.capePhysics == "shoulder" ? 2
-                                  : options.capePhysics == "off"    ? 0
-                                                                    : 1;
-                din.ownLeftHanded = options.hand.leftHanded;
-                din.camera = {0, 0, 0};
                 const int clip[4] = {static_cast<int>((px + 26) * scale), static_cast<int>((py + 17) * scale),
                                      52 * scale, 53 * scale};
                 entityRenderer.RenderDoll(doll, din, (px + 52.0f) * scale, (py + 65.0f) * scale,
                                           22.0f * scale, clip);
             }
         }
-        float cx, cy, cw, ch;
+        ui::CursorLayers cursor;
         if (options.showHud && !replayCtl.Playing() && !screens.AnyCoveringOpen() && !worldCovered() &&
             (camera.mode == PerspectiveMode::FirstPerson || options.thirdPersonCrosshair) &&
             hudState.mode != ui::GameMode::Spectator && !inputManager.Raw().TouchInteract() &&
-            hud->Cursor(cx, cy, cw, ch))
-            renderer->DrawHudCursor(cx, cy, cw, ch);
+            // A Java pack's 15x15 crosshair keeps its own placement on Bedrock servers too.
+            hud->Cursor(hudState.style == ui::HudStyle::Java ||
+                            (levelRenderer && levelRenderer->JavaCrosshair()),
+                        hudState.javaAttackIndicator, cursor))
+            renderer->DrawHudCursor(cursor);
     }
 }

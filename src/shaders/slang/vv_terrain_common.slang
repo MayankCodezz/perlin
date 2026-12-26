@@ -2,26 +2,30 @@
 #include "vv_common.slang"
 #include "vv_block_sampling.slang"
 
-#define VV_TERRAIN_EXPOSURE 0.45
 
 // Shared by the vv terrain vertex shaders and vv_terrain_depth so the depth
 // prepass and the equal-depth colour pass produce identical positions.
-vec4 vvTerrainClip(vec3 aPosition, vec2 aTexcoord0, float foliage, out vec3 relative)
+vec4 vvTerrainClip(vec3 position, out vec3 relative)
 {
-    precise vec3 position = aPosition;
-    if (S_WAVING > 0.001 && foliage > 0.5)
-        position += vvWave(aPosition, foliage, aTexcoord0);
     precise vec3 rel = position - u_camera.xyz;
     precise vec4 clip = mul(u_terrainClipFromRelative, vec4(rel, 1.0));
     relative = rel;
     return clip;
 }
 
+// Only for blocks that hide no neighbour: a moving opaque block would uncover the missing face.
+vec3 vvWavingPosition(vec3 position, vec2 uv, float foliage)
+{
+    return S_WAVING > 0.001 && foliage > 0.5 ? position + vvWave(position, foliage, uv) : position;
+}
+
 vec3 faceNormal(vec3 rel)
 {
     vec3 n = cross(dFdx(rel), dFdy(rel));
     float l = length(n);
-    return l > 1.0e-8 ? n / l : vec3(0.0, 1.0, 0.0);
+    if (l <= 1.0e-8) return vec3(0.0, 1.0, 0.0);
+    n /= l;
+    return dot(n, rel) > 0.0 ? -n : n;
 }
 
 float vanillaShade(vec3 n)
@@ -33,8 +37,7 @@ float vanillaShade(vec3 n)
     return clamp(up * 1.0 + down * 0.5 + z * 0.8 + x * 0.6, 0.4, 1.0);
 }
 
-// Golden-angle spiral from the original PCF kernel. Only its rotation
-// and global radius vary per fragment; the local tap positions are fixed.
+// Golden-angle spiral with fixed tap positions for spatially stable PCF.
 static const vec2 kShadowDisk[20] = {
     vec2(0.2562377519, 0.6590464434),
     vec2(-1.0983301866, -0.5419140164),
@@ -65,61 +68,25 @@ float shadowDepth(vec2 uv, float which)
     return texture2DLod(s_shadowEnt, uv, 0.0).r;
 }
 
-vec2 rotateShadowTap(vec2 p, vec2 rotation)
+float shadowTap(vec3 sc, float ndl, vec4 info, float which, int taps)
 {
-    return vec2(p.x * rotation.x - p.y * rotation.y,
-                p.x * rotation.y + p.y * rotation.x);
-}
-
-float shadowTap(vec3 p, vec3 sc, float ndl, vec4 info, float which, float taps, inout vec2 rotation, inout bool rotationReady)
-{
-    float texelWorld = info.y * info.x;
-    vec2 edge = min(sc.xy, vec2(1.0, 1.0) - sc.xy);
+    vec2 edge = min(sc.xy, vec2_splat(1.0) - sc.xy);
     float inside = smoothstep(0.0, 0.06, min(edge.x, edge.y));
-    float lit = 1.0;
-    VV_BRANCH if (inside > 0.0)
-    {
-        float bias = (texelWorld * 1.8 * (1.0 - ndl) + 0.05) / info.z;
-        // The single-tap path had zero radius. It never needed hash,
-        // trigonometry, or the PCF loop.
-        VV_BRANCH if (taps < 1.5)
-            return mix(1.0, (sc.z - bias <= shadowDepth(sc.xy, which)) ? 1.0 : 0.0, inside);
-        float radius = clamp(0.07 * S_SHADOW_SOFTNESS / max(texelWorld, 1.0e-4), 1.0, 5.0) * info.x;
-        if (!rotationReady) {
-            float spin = hash12(floor(p.xz * 16.0) + floor(p.y * 16.0) * 7.31) * 6.2831853;
-            rotation = vec2(cos(spin), sin(spin));
-            rotationReady = true;
-        }
-        float sum = 0.0;
-        float start = 0.0;
-        VV_BRANCH if (taps > 4.5)
-        {
-            float probe = 0.0;
-            vec2 axis = rotation * (radius * 0.85);
-            VV_LOOP for (int k = 0; k < 4; k++)
-            {
-                float stored = shadowDepth(sc.xy + axis, which);
-                probe += (sc.z - bias <= stored) ? 1.0 : 0.0;
-                axis = vec2(-axis.y, axis.x);
-            }
-            if (probe < 0.5 || probe > 3.5)
-                return mix(1.0, probe * 0.25, inside);
-            sum = probe;
-            start = 4.0;
-            taps += 4.0;
-        }
-        float scale = radius * inversesqrt(taps);
-        VV_LOOP for (int i = 0; i < 20; i++)
-        {
-            if (float(i) >= taps - start)
-                break;
-            vec2 uv = sc.xy + rotateShadowTap(kShadowDisk[i], rotation) * scale;
-            float stored = shadowDepth(uv, which);
-            sum += (sc.z - bias <= stored) ? 1.0 : 0.0;
-        }
-        lit = mix(1.0, sum / taps, inside);
-    }
-    return lit;
+    if (inside <= 0.0 || sc.z < 0.0 || sc.z > 1.0) return 1.0;
+
+    float texelWorld = info.y * info.x;
+    float bias = (texelWorld * 1.8 * (1.0 - ndl) + 0.05) / max(info.z, 1.0e-4);
+    float receiver = sc.z - bias;
+    if (taps == 1) return mix(1.0, step(receiver, shadowDepth(sc.xy, which)), inside);
+
+    // Keep the kernel fixed on the receiver. Random per-texel rotation and
+    // bailing out after a few agreeing taps made penumbrae visibly speckled.
+    float radius = clamp(0.10 * S_SHADOW_SOFTNESS / max(texelWorld, 1.0e-4), 1.0, 5.0) * info.x;
+    float scale = radius * inversesqrt(float(taps));
+    float lit = 0.0;
+    VV_LOOP for (int i = 0; i < taps; ++i)
+        lit += step(receiver, shadowDepth(sc.xy + kShadowDisk[i] * scale, which));
+    return mix(1.0, lit / float(taps), inside);
 }
 
 vec3 shadowGlass(vec3 sc, float ndl, vec4 info, float second)
@@ -135,8 +102,17 @@ vec3 shadowGlass(vec3 sc, float ndl, vec4 info, float second)
 
 float sunShadow(vec3 world, vec3 n, float ndl, out vec3 tint)
 {
+    tint = vec3_splat(1.0);
+    if (u_shadowInfo.w < 0.5) return -1.0;
     float texelWorld = u_shadowInfo.y * u_shadowInfo.x;
-    vec3 p = world + n * (texelWorld * 1.5 + 0.02);
+    vec3 receiver = world;
+    // Lock the receiver to the centres of world-space texels on axis-aligned
+    // surfaces. Never snap the coordinate normal to the surface.
+    VV_BRANCH if (u_packEffects.x > 0.5 && max(abs(n.x), max(abs(n.y), abs(n.z))) > 0.999) {
+        vec3 snapped = (floor(world * 16.0) + vec3_splat(0.5)) * (1.0 / 16.0);
+        receiver += (snapped - world) * (vec3_splat(1.0) - abs(n));
+    }
+    vec3 p = receiver + n * (texelWorld * 1.5 + 0.02);
     vec3 sc = mul(u_shadowMtx, vec4(p, 1.0)).xyz;
     float fade = u_shadowInfoB.w;
     tint = shadowGlass(sc, ndl, u_shadowInfo, 0.0);
@@ -149,101 +125,73 @@ float sunShadow(vec3 world, vec3 n, float ndl, out vec3 tint)
     if (u_shadowInfo.w < 0.5)
         return -1.0;
     float filterLevel = floor(S_SHADOW_FILTER + 0.5);
-    float taps = filterLevel < 0.5 ? 1.0 : (filterLevel < 1.5 ? 6.0 : (filterLevel < 2.5 ? 12.0 : 20.0));
-    float viewDist = length(world - u_camera.xyz);
-    taps = viewDist > 96.0 ? 1.0 : (viewDist > 48.0 ? min(taps, 6.0) : taps);
-    vec2 rotation = vec2(0.0, 0.0);
-    bool rotationReady = false;
-    float lit = shadowTap(p, sc, ndl, u_shadowInfo, 0.0, taps, rotation, rotationReady);
+    int taps = filterLevel < 0.5 ? 1 : (filterLevel < 1.5 ? 8 : (filterLevel < 2.5 ? 12 : 20));
+    float lit = shadowTap(sc, ndl, u_shadowInfo, 0.0, taps);
     VV_BRANCH if (fade > 0.0)
-        lit = mix(lit, shadowTap(p, scB, ndl, u_shadowInfoB, 1.0, taps, rotation, rotationReady), fade);
+        lit = mix(lit, shadowTap(scB, ndl, u_shadowInfoB, 1.0, taps), fade);
     VV_BRANCH if (u_shadowInfoE.w > 0.5)
     {
         vec3 scE = mul(u_shadowMtxE, vec4(p, 1.0)).xyz;
-        lit = min(lit, shadowTap(p, scE, ndl, u_shadowInfoE, 2.0, taps, rotation, rotationReady));
+        lit = min(lit, shadowTap(scE, ndl, u_shadowInfoE, 2.0, taps));
     }
     return lit;
 }
 
-vec3 vvVibrantTint(vec3 tint)
+// Mesher encodes the exact legacy directional shade in the packed normal's
+// alpha. Color already includes vertex AO. Remove only directional shade;
+// never estimate it from a derivative normal or multiply AO a second time.
+vec3 unshadeTerrainTint(vec3 tint, float faceShade)
 {
-    float hi = max(tint.r, max(tint.g, tint.b));
-    float lo = min(tint.r, min(tint.g, tint.b));
-    float sat = clamp((hi - lo) / max(hi, 0.001) * 2.5, 0.0, 1.0);
-    float l = dot(tint, vec3(0.2126, 0.7152, 0.0722));
-    vec3 natural = mix(tint, vec3_splat(l), 0.16) * vec3(1.06, 1.0, 0.86);
-    return mix(tint, natural, sat);
+    return clamp(tint / (faceShade > 0.001 ? faceShade : 1.0), 0.0, 1.0);
 }
 
-vec3 vvLit(vec3 texRgb, vec3 tint, vec3 n, vec3 rel, vec2 light, float backlight, float emissive, vec3 sunLight, vec3 skyLight)
+vec3 surfaceAlbedo(vec3 textureColor, vec3 tint, vec3 n)
 {
-    float shade = vanillaShade(n);
-    vec3 tintAo = vvVibrantTint(clamp(tint / max(shade, 0.01), 0.0, 1.5));
-    vec3 albedo = vvPow(clamp(texRgb * tintAo, 0.0, 1.0), vec3_splat(2.2));
-    VV_BRANCH if (u_skyParams.z <= 0.5)
-    {
-        vec3 lmOnly = vvPow(sampleLightmap(light * 240.0), vec3_splat(2.2));
-        return vvTonemap(albedo * (lmOnly * 2.4 + vec3(0.05, 0.035, 0.04) * S_AMBIENT) * mix(shade, 1.0, 0.4) +
-                         albedo * emissive * 2.5);
+    return vvPow(clamp(textureColor * tint, 0.0, 1.0), vec3_splat(2.2));
+}
+
+vec3 localBlockLighting(vec3 n, vec3 rel, float blockLevel)
+{
+    float held = u_heldLight.x / 15.0;
+    if (held > blockLevel) {
+        float d = length(rel);
+        float reach = 3.0 + 11.0 * held;
+        float a = clamp(1.0 - d / reach, 0.0, 1.0);
+        blockLevel = max(blockLevel, a * a * held * (0.45 + 0.55 * max(dot(n, -rel / max(d, 0.001)), 0.0)));
     }
-    vec3 hdr;
-    {
-        vec3 viewDir = vec3_splat(0.0);
-        bool viewReady = false;
-        vec3 world = rel + u_camera.xyz;
-        float skyl = light.y;
-        vec3 L = lightDirection();
-        float ndl = dot(n, L);
-        float sky = smoothstep(0.30, 0.95, skyl);
-        float sunUp = smoothstep(0.0, 0.08, L.y);
+    float b2 = blockLevel * blockLevel;
+    return vec3(1.0, 0.59, 0.26) * b2 * (0.09 + 2.9 * b2) * S_BLOCK;
+}
 
-        float direct = 0.0;
-        vec3 sunTint = vec3_splat(1.0);
-        VV_BRANCH if ((ndl > 0.0 || backlight > 0.0) && sky > 0.0 && sunUp > 0.0)
-        {
-            vec3 glassTint;
-            float s = sunShadow(world, n, max(ndl, 0.0), glassTint);
-            s = s < 0.0 ? 1.0 : mix(1.0, s, S_SHADOW_STRENGTH);
-            s *= sky * vvCloudShadow(world);
-            float scatter = 0.0;
-            VV_BRANCH if (backlight != 0.0 && S_FOLIAGE != 0.0)
-            {
-                viewDir = normalize(rel);
-                viewReady = true;
-                float VoL = clamp(dot(viewDir, L), 0.0, 1.0);
-                scatter = vvPow(VoL, 10.0) * backlight * S_FOLIAGE * (1.0 - vvRain());
-            }
-            float wrap = mix(max(ndl, 0.0), clamp(abs(ndl) * 0.6 + 0.35, 0.0, 1.0), backlight * clamp(S_FOLIAGE, 0.0, 1.0));
-            direct = (wrap + scatter * 1.5) * s * sunUp;
-            sunTint = glassTint;
-        }
-        float depthBelow = (u_camera.y + u_dynParams.z) - world.y;
-        float submerged = vvUnderwater() * step(0.0, depthBelow);
-        VV_BRANCH if (submerged > 0.5)
-        {
-            float caustic = vvCaustics(world, u_time.x) * max(n.y, 0.0);
-            direct *= exp(-0.07 * max(depthBelow, 0.0)) * (0.55 + caustic * 1.9);
-        }
+float rasterVisibility(vec3 rel, vec3 n, vec3 L, out vec3 glass)
+{
+    float visibility = sunShadow(rel + u_camera.xyz, n, max(dot(n, L), 0.0), glass);
+    return visibility < 0.0 ? 1.0 : mix(1.0, visibility, S_SHADOW_STRENGTH);
+}
 
-        float skyView = 0.78 + 0.22 * n.y;
-        vec3 ambient = skyLight * skyl * skyl * skyView * 1.2;
-        ambient += sunLight * 0.06 * skyl * clamp(-n.y * 0.5 + 0.5, 0.0, 1.0) * smoothstep(0.0, 0.2, L.y);
+#include "vv_surface.slang"
+#ifdef PERLIN_SOFTWARE_RT
+#include "software_ray.slang"
+#include "rt_surface.slang"
+#endif
 
-        float bl = light.x;
-        float held = u_heldLight.x / 15.0;
-        VV_BRANCH if (held > 0.001 && bl <= held * 1.00001)
-        {
-            if (!viewReady) viewDir = normalize(rel);
-            float reach = 3.0 + held * 11.0;
-            float att = clamp(1.0 - length(rel) / reach, 0.0, 1.0);
-            bl = max(bl, att * att * held * (0.35 + 0.65 * max(dot(n, -viewDir), 0.0)));
-        }
-        vec3 block = vec3(1.0, 0.70, 0.42) * (bl * bl * bl * 2.2 + bl * bl * 0.25) * S_BLOCK;
-
-        vec3 minLight = vec3(0.012, 0.015, 0.022) * (1.0 - skyl * skyl) * S_NIGHT;
-        hdr = albedo * ((sunLight * sunTint * direct + ambient) * VV_TERRAIN_EXPOSURE + block + minLight) + albedo * emissive * 3.0;
+vec3 vvLit(vec3 texRgb, vec3 tint, vec3 n, vec3 rel, vec2 light, float backlight, float emissive, vec3 sunLight, vec3 skyLight, float material, vec3 shadingNormal)
+{
+    vec3 albedo = surfaceAlbedo(texRgb, tint, n);
+    if (u_skyParams.z <= 0.5) {
+        vec3 lm = vvPow(sampleLightmap(light * 240.0), vec3_splat(2.2));
+        return vvTonemap(albedo * (lm * 1.8 + localBlockLighting(n, rel, light.x) + vec3_splat(emissive * 3.0)));
     }
-    return vvTonemap(hdr);
+#ifdef PERLIN_SOFTWARE_RT
+    return rtSurface(albedo, n, shadingNormal, rel, light, backlight, emissive, sunLight, skyLight, material);
+#else
+    return vibrantSurface(albedo, n, shadingNormal, rel, light, backlight, emissive, sunLight, skyLight, material);
+#endif
+}
+
+vec3 vvLit(vec3 texRgb, vec3 tint, vec3 n, vec3 rel, vec2 light, float backlight, float emissive, vec3 sunLight, vec3 skyLight, float material)
+{
+    return vvLit(texRgb, tint, n, rel, light, backlight, emissive, sunLight, skyLight, material, n);
 }
 
 vec3 vvFogColor(vec4 haze)
@@ -251,7 +199,7 @@ vec3 vvFogColor(vec4 haze)
     return mix(u_fogColor.rgb, haze.rgb, step(0.5, u_skyParams.z) * (1.0 - vvUnderwater()));
 }
 
-vec3 vvFog(vec3 color, vec2 fogDistance, vec4 haze)
+vec3 vvFog(vec3 color, vec2 fogDistance, vec4 haze, vec3 relative)
 {
     color = mix(color, haze.rgb, haze.a);
     VV_BRANCH if (vvUnderwater() > 0.5)
@@ -262,7 +210,32 @@ vec3 vvFog(vec3 color, vec2 fogDistance, vec4 haze)
     }
     float f = fogAmount(fogDistance.x, fogDistance.y);
     f = f * f * (3.0 - 2.0 * f);
-    return mix(color, vvFogColor(haze), f);
+    color = mix(color, vvFogColor(haze), f);
+    // Two shadow-map probes approximate a low-cost atmospheric light shaft.
+    // This uses the existing cascade, not additional render targets or passes.
+    VV_BRANCH if (u_packEffects.y > 0.001 && S_FOG > 0.001 && u_shadowInfo.w > 0.5 &&
+                  u_skyParams.z > 0.5 && fogDistance.x > 8.0 && fogDistance.x < 120.0) {
+        vec3 L = lightDirection();
+        float daylight = smoothstep(0.02, 0.2, L.y);
+        if (daylight > 0.0) {
+            float lit = 0.0;
+            float weight = 0.0;
+            VV_LOOP for (int k = 0; k < 2; ++k) {
+                float t = k == 0 ? 0.30 : 0.65;
+                vec3 sc = mul(u_shadowMtx, vec4(u_camera.xyz + relative * t, 1.0)).xyz;
+                if (all(sc.xy > vec2_splat(0.0)) && all(sc.xy < vec2_splat(1.0)) && sc.z >= 0.0 && sc.z <= 1.0) {
+                    lit += sc.z - 0.0005 <= shadowDepth(sc.xy, 0.0) ? 1.0 : 0.0;
+                    weight += 1.0;
+                }
+            }
+            float facing = max(dot(normalize(relative), L), 0.0);
+            float amount = u_packEffects.y * daylight * (lit / max(weight, 1.0)) *
+                smoothstep(8.0, 48.0, fogDistance.x) * (1.0 - smoothstep(80.0, 120.0, fogDistance.x)) *
+                (0.015 + 0.09 * facing * facing * facing * facing) * (1.0 - vvRain());
+            color = mix(color, vvTonemap(vvMainLight() * 1.5), clamp(amount, 0.0, 0.25));
+        }
+    }
+    return color;
 }
 
 float isTile(float layer, float tile)

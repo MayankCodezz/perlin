@@ -1,26 +1,16 @@
 #include "client/systems/particle/ParticleSystem.hpp"
+#include "client/systems/gfx/Frustum.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-#include "world/level/block/BlockPalette.hpp"
+#include "world/level/NearbyBlocks.hpp"
+#include "world/level/block/BlockDefinition.hpp"
+#include "world/level/block/Blocks.hpp"
 
 namespace perlin::particle {
 
     namespace {
-        enum Ambient : int8_t {
-            kNone = -1,
-            kUnknown = 0,
-            kTorch = 1,
-            kSoulTorch = 2,
-            kRedstoneTorch = 3,
-            kLava = 4,
-            kFire = 5,
-            kCandle = 6,
-            kBubbleUp = 7,
-            kBubbleDown = 8
-        };
-
         uint32_t Pack(const glm::vec3& c, float a) {
             const auto b = [](float v) {
                 return static_cast<uint32_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
@@ -31,6 +21,17 @@ namespace perlin::particle {
         int GenericColumn(int age, int lifetime) {
             const int index = std::clamp(age * 7 / std::max(lifetime, 1), 0, 7);
             return 7 - index;
+        }
+    }
+
+    void ParticleSystem::Enqueue(const Particle& particle) {
+        const int count = density[static_cast<size_t>(particle.kind)].Emit();
+        if (!count)
+            return;
+        particles.push_back(particle);
+        for (int i = 1; i < count && particles.size() < 6000; ++i) {
+            auto& extra = particles.emplace_back(particle);
+            extra.vel += glm::dvec3(Rand() - .5, Rand() - .5, Rand() - .5) * .08;
         }
     }
 
@@ -48,10 +49,77 @@ namespace perlin::particle {
         p.lifetime = static_cast<int>(4.0f / (Rand() * 0.9f + 0.1f));
     }
 
+    // Native equivalent of minecraft:block_destruct. The hit and destruction
+    // events use the same emitter with different radius, count and speed.
+    void ParticleSystem::EmitDebris(const TileChoice& choice, const glm::dvec3& origin, bool hit) {
+        // Check the effect budget before starting a burst, never halfway through it.
+        if (debris.size() > 500)
+            return;
+        const int count = density[static_cast<size_t>(Kind::Terrain)].Emit(hit ? 1 : 100);
+        const double radius = hit ? 0.0 : 0.5;
+        for (int i = 0; i < count; ++i) {
+            auto& fragment = debris.emplace_back();
+            auto& quad = fragment.quad;
+            const float sizeRandom = Rand();
+            quad.half = 0.0375f * (1.0f + sizeRandom);
+            quad.terrainTile = choice.tile;
+            quad.lookAtCamera = true;
+            quad.u0 = 0.75f * sizeRandom;
+            quad.v0 = 0.75f * Rand();
+            quad.u1 = quad.u0 + 0.25f;
+            quad.v1 = quad.v0 + 0.25f;
+            quad.centre = origin + radius * glm::dvec3{Rand() * 2 - 1, Rand() * 2 - 1, Rand() * 2 - 1};
+            const glm::dvec3 direction{Rand() * 2 - 1, 1, Rand() * 2 - 1};
+            fragment.velocity = glm::normalize(direction) * (4.0 * Rand() * (hit ? 0.7 : 1.0));
+            fragment.remaining = 0.2f / (Rand() * 0.9f + 0.1f);
+            fragment.tint = choice.tint;
+        }
+    }
+
+    void ParticleSystem::UpdateDebris(float dt, const WorldAccess& world) {
+        if (dt <= 0 || debris.empty())
+            return;
+        // Bound travel per step so a slow frame can't skip a contact.
+        const int steps = std::clamp(static_cast<int>(std::ceil(dt * 40)), 1, 10);
+        const double step = dt / steps;
+        for (auto& f : debris) {
+            f.remaining -= dt;
+            if (f.remaining <= 0)
+                continue;
+            auto& pos = f.quad.centre;
+            auto& vel = f.velocity;
+            for (int i = 0; i < steps; ++i) {
+                vel += (glm::dvec3(0, -9.8, 0) - 0.5 * vel) * step;
+                for (int axis = 0; axis < 3; ++axis) {
+                    const double next = pos[axis] + vel[axis] * step;
+                    auto probe = pos;
+                    probe[axis] = next + std::copysign(0.1, vel[axis]);
+                    const glm::ivec3 cell(glm::floor(probe));
+                    // A remote destruction can arrive before the block update.
+                    // Only collide with a face when entering another cell.
+                    if (world.solid && cell[axis] != std::floor(pos[axis]) &&
+                        world.solid(cell.x, cell.y, cell.z)) {
+                        vel[axis] *= -0.1;
+                        for (int other = 0; other < 3; ++other)
+                            if (other != axis)
+                                vel[other] *= std::max(0.0, 1.0 - 5.0 * step);
+                    } else {
+                        pos[axis] = next;
+                    }
+                }
+            }
+        }
+        std::erase_if(debris, [](const Fragment& f) {
+            return f.remaining <= 0;
+        });
+    }
+
     void ParticleSystem::Destroy(int x, int y, int z, uint16_t id) {
         TileChoice choice;
         if (!tileFor || !tileFor(id, x, y, z, -1, choice))
             return;
+        if (choice.bedrock)
+            return EmitDebris(choice, {x + 0.5, y + 0.5, z + 0.5}, false);
         constexpr int kN = 4;
         for (int i = 0; i < kN; i++)
             for (int j = 0; j < kN; j++)
@@ -66,7 +134,7 @@ namespace perlin::particle {
                     p.tile = choice.tile;
                     p.u = Rand() * 3.0f;
                     p.v = Rand() * 3.0f;
-                    particles.push_back(p);
+                    Enqueue(p);
                 }
     }
 
@@ -74,6 +142,18 @@ namespace perlin::particle {
         TileChoice choice;
         if (!tileFor || !tileFor(id, x, y, z, face, choice))
             return;
+        if (choice.bedrock) {
+            glm::dvec3 pos(x, y, z);
+            for (int axis = 0; axis < 3; ++axis)
+                pos[axis] += choice.lo[axis] + 0.1 + Rand() * (choice.hi[axis] - choice.lo[axis] - 0.2);
+            if (face >= 0 && face < 6) {
+                constexpr int axes[] = {1, 1, 2, 2, 0, 0};
+                const int axis = axes[face];
+                pos[axis] =
+                    glm::dvec3(x, y, z)[axis] + (face & 1 ? choice.hi[axis] + 0.1 : choice.lo[axis] - 0.1);
+            }
+            return EmitDebris(choice, pos, true);
+        }
         const float r = 0.1f;
         double px = x + Rand() * (1.0 - 2 * r) + r, py = y + Rand() * (1.0 - 2 * r) + r,
                pz = z + Rand() * (1.0 - 2 * r) + r;
@@ -112,7 +192,7 @@ namespace perlin::particle {
         p.tile = choice.tile;
         p.u = Rand() * 3.0f;
         p.v = Rand() * 3.0f;
-        particles.push_back(p);
+        Enqueue(p);
     }
 
     void ParticleSystem::Spawn(Kind kind, const glm::dvec3& at, const glm::dvec3& velocity, float scale,
@@ -289,7 +369,7 @@ namespace perlin::particle {
         default:
             return;
         }
-        particles.push_back(p);
+        Enqueue(p);
     }
 
     size_t ParticleSystem::SpawnJavaBurst(const java::ParticleBurst& p, uint16_t block,
@@ -411,6 +491,11 @@ namespace perlin::particle {
         default:
             return 0;
         }
+        if (p.tint) {
+            color = glm::vec3((*p.tint)[0], (*p.tint)[1], (*p.tint)[2]);
+            scale *= p.scale;
+        }
+
         const glm::dvec3 offset(p.offset[0], p.offset[1], p.offset[2]);
         std::normal_distribution<double> gaussian(0.0, 1.0);
         for (size_t i = 0; i < count; ++i) {
@@ -421,12 +506,17 @@ namespace perlin::particle {
             const glm::dvec3 pos = p.count ? at + random() * offset : at;
             glm::dvec3 vel = p.count ? random() * double(p.speed) : offset * double(p.speed);
             glm::vec3 tint = color;
-            if (p.count == 0 && (p.id == 15 || p.id == 16 || p.id == 30)) {
+            if (!p.tint && p.count == 0 && (p.id == 15 || p.id == 16 || p.id == 30)) {
                 tint = glm::clamp(glm::vec3(vel), glm::vec3(0), glm::vec3(1));
                 if (p.id == 30 && tint.x == 0)
                     tint.x = 1;
                 vel = glm::dvec3(0);
             }
+            if (p.sprite != java::ParticleSprite::Default) {
+                SpawnJavaSprite(p, pos, vel);
+                continue;
+            }
+
             if (kind == Kind::Terrain) {
                 TileChoice choice;
                 const int x = int(std::floor(pos.x)), y = int(std::floor(pos.y)), z = int(std::floor(pos.z));
@@ -441,9 +531,19 @@ namespace perlin::particle {
                 particle.tile = choice.tile;
                 particle.u = Rand() * 3.f;
                 particle.v = Rand() * 3.f;
-                particles.push_back(particle);
-            } else
+                Enqueue(particle);
+            } else {
+                const auto before = particles.size();
                 Spawn(kind, pos, vel, scale, tint);
+                if (particles.size() == before)
+                    continue;
+
+                if (p.endTint) {
+                    const auto& end = *p.endTint;
+                    for (auto j = before; j < particles.size(); ++j)
+                        particles[j].endColour = glm::vec3(end[0], end[1], end[2]);
+                }
+            }
         }
         return count;
     }
@@ -552,6 +652,10 @@ namespace perlin::particle {
         case 20065:
             AddTotemEmitter(at);
             return true;
+        case 16400: // HugeExplode
+            burst(Kind::Poof, 1, 0.0, 1.5f);
+            return true;
+        case 16401: // HugeExplodeSeed
         case 2025:
         case 2026:
             burst(Kind::Poof, 24, 3.0, 1.5f);
@@ -604,12 +708,55 @@ namespace perlin::particle {
         }
     }
 
+    void ParticleSystem::SpawnBlockExplosion(const BlockExplosion& explosion) {
+        for (const glm::dvec3& block : explosion.blocks) {
+            if (particles.size() >= 6000)
+                return;
+            const auto puff = MakeExplosionPuff(explosion, block, [this] {
+                return static_cast<double>(Rand());
+            });
+            Spawn(Kind::Poof, puff.puff, puff.velocity);
+            Spawn(Kind::Smoke, puff.smoke, puff.velocity);
+        }
+    }
+
     void ParticleSystem::Step(Particle& p, const WorldAccess& world) {
+        if (p.delay > 0) {
+            --p.delay;
+            return;
+        }
+
         p.prev = p.pos;
         if (p.age++ >= p.lifetime) {
             p.age = p.lifetime + 1;
             return;
         }
+
+        if (p.vibration) {
+            const auto& signal = *p.vibration;
+            const auto& pos = signal.position;
+            glm::dvec3 target(pos[0], pos[1], pos[2]);
+            if (signal.entity) {
+                auto entity = world.entityPosition ? world.entityPosition(*signal.entity) : std::nullopt;
+                if (!entity) {
+                    p.age = p.lifetime + 1;
+                    return;
+                }
+
+                target = *entity;
+                target.y += signal.offset;
+            }
+
+            const double remaining = std::max(1, p.lifetime - p.age);
+            p.pos += (target - p.pos) / remaining;
+            return;
+        }
+
+        if (p.javaCritical) {
+            p.colour.g *= 0.96f;
+            p.colour.b *= 0.9f;
+        }
+
         if (p.kind == Kind::Lava) {
             if (Rand() > static_cast<float>(p.age) / static_cast<float>(p.lifetime))
                 pendingSmoke.emplace_back(p.pos, p.vel);
@@ -669,11 +816,75 @@ namespace perlin::particle {
         }
     }
 
+    void ParticleSystem::Clear() {
+        particles.clear();
+        debris.clear();
+        emitters.clear();
+        criticalEmitters.clear();
+    }
+
+    void ParticleSystem::EmitCritical(const CriticalEmitter& emitter) {
+        for (int i = 0; i < 16 && particles.size() < 6000; ++i) {
+            const double x = Rand() * 2 - 1;
+            const double y = Rand() * 2 - 1;
+            const double z = Rand() * 2 - 1;
+            if (x * x + y * y + z * z > 1)
+                continue;
+
+            const glm::dvec3 offset{x * emitter.width / 4, (0.5 + y / 4) * emitter.height,
+                                    z * emitter.width / 4};
+            Particle p;
+            Base(p, emitter.feet + offset, glm::dvec3(0));
+            p.kind = Kind::Crit;
+            p.javaCritical = true;
+            p.physics = false;
+            p.friction = 0.7f;
+            p.gravity = 0.5f;
+            p.vel = p.vel * double(0.1f) + glm::dvec3(x, y + 0.2, z) * 0.4;
+            p.colour = glm::vec3(Rand() * 0.3f + 0.6f);
+            p.quadSize *= 0.75f;
+            p.lifetime = std::max(1, int(6.0 / (Rand() * 0.8 + 0.6)));
+            p.byAge = true;
+            Step(p, {});
+
+            if (emitter.enchanted) {
+                p.colour.r *= 0.3f;
+                p.colour.g *= 0.8f;
+            }
+
+            Enqueue(p);
+        }
+    }
+
+    void ParticleSystem::AddJavaCrit(uint32_t entity, const glm::dvec3& feet, float width, float height,
+                                     bool enchanted) {
+        if (criticalEmitters.size() >= 256 || width <= 0 || height <= 0)
+            return;
+
+        criticalEmitters.push_back({entity, feet, width, height, enchanted, 2});
+        EmitCritical(criticalEmitters.back());
+    }
+
     void ParticleSystem::AddTotemEmitter(const glm::dvec3& at) {
         emitters.push_back({at, 0, 30});
     }
 
     void ParticleSystem::Tick(const WorldAccess& world, const glm::dvec3& around) {
+        for (auto it = criticalEmitters.begin(); it != criticalEmitters.end();) {
+            const auto feet = world.entityPosition ? world.entityPosition(it->entity) : std::nullopt;
+            if (!feet) {
+                it = criticalEmitters.erase(it);
+                continue;
+            }
+
+            it->feet = *feet;
+            EmitCritical(*it);
+            if (--it->remaining == 0)
+                it = criticalEmitters.erase(it);
+            else
+                ++it;
+        }
+
         for (Emitter& e : emitters) {
             for (int i = 0; i < 16; i++) {
                 const double dx = Rand() * 2.0 - 1.0, dy = Rand() * 2.0 - 1.0, dz = Rand() * 2.0 - 1.0;
@@ -706,42 +917,30 @@ namespace perlin::particle {
     }
 
     void ParticleSystem::Ambient(const WorldAccess& world, const glm::dvec3& around) {
-        if (!world.block)
+        if (!world.level)
             return;
-        auto& pal = BlockPalette::Instance();
+        auto& pal = BlockRegistry::Instance();
         const int cx = static_cast<int>(std::floor(around.x)), cy = static_cast<int>(std::floor(around.y)),
                   cz = static_cast<int>(std::floor(around.z));
+        const NearbyBlocks nearby(*world.level, cx, cy, cz);
         for (int i = 0; i < 667; i++) {
             const int x = cx + RandInt(16) - RandInt(16), y = cy + RandInt(16) - RandInt(16),
                       z = cz + RandInt(16) - RandInt(16);
-            const uint16_t id = world.block(x, y, z);
+            const uint16_t id = nearby.Get(x, y, z);
             if (id == 0)
                 continue;
-            if (id >= ambientKind.size())
-                ambientKind.resize(static_cast<size_t>(id) + 256, kUnknown);
-            int8_t& kind = ambientKind[id];
-            if (kind == kUnknown) {
-                const std::string name = pal.Name(id);
-                kind = kNone;
-                if (name == "minecraft:torch" || name == "minecraft:copper_torch")
-                    kind = kTorch;
-                else if (name == "minecraft:soul_torch")
-                    kind = kSoulTorch;
-                else if (name == "minecraft:redstone_torch")
-                    kind = kRedstoneTorch;
-                else if (name == "minecraft:lava" || name == "minecraft:flowing_lava")
-                    kind = kLava;
-                else if (name == "minecraft:fire")
-                    kind = kFire;
-                else if (name == "minecraft:bubble_column")
-                    kind = pal.StateInt(id, "drag_down", 0) != 0 ? kBubbleDown : kBubbleUp;
-            }
-            if (kind == kNone)
+            if (id >= ambientBlocks.size())
+                ambientBlocks.resize(static_cast<size_t>(id) + 256);
+            auto& ambient = ambientBlocks[id];
+            if (!ambient)
+                ambient = blocks::find(pal.Name(id)).ambient;
+            if (*ambient == blocks::AmbientParticles::None)
                 continue;
             const double bx = x + 0.5, bz = z + 0.5;
-            switch (kind) {
-            case kTorch:
-            case kSoulTorch: {
+            using enum blocks::AmbientParticles;
+            switch (*ambient) {
+            case Torch:
+            case SoulTorch: {
                 double ox = 0, oz = 0, oy = 0.7;
                 const std::string facing = pal.StateString(id, "torch_facing_direction", "top");
                 if (facing != "top" && facing != "unknown") {
@@ -751,38 +950,41 @@ namespace perlin::particle {
                 }
                 const glm::dvec3 at(bx + ox, y + oy, bz + oz);
                 Spawn(Kind::Smoke, at);
+                const auto start = particles.size();
                 Spawn(Kind::Flame, at);
-                if (kind == kSoulTorch && !particles.empty()) {
-                    particles.back().cellX = 2;
-                    particles.back().cellY = 3;
-                }
+                if (*ambient == SoulTorch)
+                    for (auto j = start; j < particles.size(); ++j) {
+                        particles[j].cellX = 2;
+                        particles[j].cellY = 3;
+                    }
                 break;
             }
-            case kRedstoneTorch: {
+            case RedstoneTorch: {
                 Spawn(Kind::Dust,
                       {bx + (Rand() - 0.5) * 0.2, y + 0.7 + (Rand() - 0.5) * 0.2, bz + (Rand() - 0.5) * 0.2});
                 break;
             }
-            case kLava: {
-                if (world.block(x, y + 1, z) == 0 && RandInt(100) == 0)
+            case Lava: {
+                if (nearby.Get(x, y + 1, z) == 0 && RandInt(100) == 0)
                     Spawn(Kind::Lava, {x + Rand(), y + 1.0, z + Rand()});
                 break;
             }
-            case kFire: {
+            case Fire: {
                 for (int n = 0; n < 3; n++)
                     Spawn(Kind::LargeSmoke, {x + Rand(), y + Rand() * 0.5 + 0.5, z + Rand()});
                 break;
             }
-            case kBubbleUp: {
-                Spawn(Kind::Bubble, {bx, y + 0.1, bz}, glm::dvec3(0.0, 0.2, 0.0));
-                Spawn(Kind::Bubble, {x + Rand(), y + Rand(), z + Rand()}, glm::dvec3(0.0, 0.2, 0.0));
-                break;
-            }
-            case kBubbleDown: {
+            case BubbleColumn: {
+                if (pal.StateInt(id, "drag_down", 0) == 0) {
+                    Spawn(Kind::Bubble, {bx, y + 0.1, bz}, glm::dvec3(0.0, 0.2, 0.0));
+                    Spawn(Kind::Bubble, {x + Rand(), y + Rand(), z + Rand()}, glm::dvec3(0.0, 0.2, 0.0));
+                    break;
+                }
+                const auto start = particles.size();
                 Spawn(Kind::Bubble, {bx, y + 0.8, z + Rand()}, glm::dvec3(0.0, -0.2, 0.0));
-                if (!particles.empty()) {
-                    particles.back().gravity = 0.05f;
-                    particles.back().colour = glm::vec3(0.75f, 0.8f, 1.0f);
+                for (auto j = start; j < particles.size(); ++j) {
+                    particles[j].gravity = 0.05f;
+                    particles[j].colour = glm::vec3(0.75f, 0.8f, 1.0f);
                 }
                 break;
             }
@@ -792,9 +994,34 @@ namespace perlin::particle {
         }
     }
 
-    void ParticleSystem::Collect(float partial, const WorldAccess& world, std::vector<Quad>& out) const {
-        out.reserve(out.size() + particles.size());
+    void ParticleSystem::Collect(float partial, const WorldAccess& world, std::vector<Quad>& out,
+                                 unsigned hiddenKinds) const {
+        out.reserve(out.size() + particles.size() + debris.size());
+        if (!(hiddenKinds & (1u << static_cast<unsigned>(Kind::Terrain)))) {
+            for (const auto& fragment : debris) {
+                Quad q = fragment.quad;
+                if (world.frustum) {
+                    const glm::vec3 c(q.centre);
+                    const float r = q.half * 1.415f + .125f;
+                    if (!world.frustum->Visible(c.x - r, c.y - r, c.z - r, c.x + r, c.y + r, c.z + r))
+                        continue;
+                }
+                auto colour = fragment.tint;
+                if (world.lightLevels) {
+                    const auto levels = world.lightLevels(q.centre);
+                    q.blockLight = static_cast<int8_t>(levels.x);
+                    q.skyLight = static_cast<int8_t>(levels.y);
+                } else if (world.light) {
+                    colour *= world.light(q.centre);
+                }
+                q.abgr = Pack(colour, 1);
+                out.push_back(q);
+            }
+        }
         for (const Particle& p : particles) {
+            if (p.delay > 0 || (hiddenKinds & (1u << static_cast<unsigned>(p.kind))))
+                continue;
+
             Quad q;
             q.centre = p.prev + (p.pos - p.prev) * static_cast<double>(partial);
             const float t =
@@ -814,6 +1041,13 @@ namespace perlin::particle {
                 break;
             }
             q.half = std::max(size, 0.0f);
+            if (world.frustum) {
+                // Rotation cannot move a corner farther than sqrt(2) half widths.
+                const float r = q.half * 1.415f + .125f;
+                const glm::vec3 c(q.centre);
+                if (!world.frustum->Visible(c.x - r, c.y - r, c.z - r, c.x + r, c.y + r, c.z + r))
+                    continue;
+            }
             glm::vec3 lit(1.0f);
             if (world.lightLevels) {
                 const glm::ivec2 l = p.fullbright ? glm::ivec2(15, 15) : world.lightLevels(q.centre);
@@ -822,7 +1056,24 @@ namespace perlin::particle {
             } else if (!p.fullbright && world.light) {
                 lit = world.light(q.centre);
             }
-            q.abgr = Pack(p.colour * lit, p.alpha);
+            auto colour = p.colour;
+            if (p.endColour) {
+                const float progress = (float(p.age) + partial) / (float(p.lifetime) + 1.0f);
+                colour = glm::mix(colour, *p.endColour, progress);
+            }
+
+            float alpha = p.alpha;
+            if (p.sprite == java::ParticleSprite::Shriek) {
+                q.half *= std::clamp(t * 0.75f, 0.f, 1.f);
+                alpha *= 1.f - std::clamp(t, 0.f, 1.f);
+            }
+
+            q.abgr = Pack(colour * lit, alpha);
+            if (p.sprite != java::ParticleSprite::Default) {
+                CollectJavaSprite(p, q, out);
+                continue;
+            }
+
             if (p.kind == Kind::Terrain) {
                 q.terrainTile = p.tile;
                 const float cu = std::floor(p.u) / 4.0f, cv = std::floor(p.v) / 4.0f;

@@ -2,6 +2,7 @@
 #include <mutex>
 #include <iostream>
 #include "client/systems/blocks/BlockGeometry.hpp"
+#include "client/systems/resources/BlockTransform.hpp"
 
 #include "util/Json.hpp"
 #include "world/level/block/BlockPalette.hpp"
@@ -20,45 +21,11 @@ namespace fs = std::filesystem;
 
 namespace perlin {
     namespace {
-        using Mat3 = std::array<std::array<float, 3>, 3>;
-
-        Mat3 Identity() {
-            return {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
-        }
-        Mat3 Mul(const Mat3& a, const Mat3& b) {
-            Mat3 r{};
-            for (int i = 0; i < 3; i++)
-                for (int j = 0; j < 3; j++)
-                    for (int k = 0; k < 3; k++)
-                        r[i][j] += a[i][k] * b[k][j];
-            return r;
-        }
-        Mat3 Rx(float a) {
-            const float c = std::cos(a), s = std::sin(a);
-            return {{{1, 0, 0}, {0, c, -s}, {0, s, c}}};
-        }
-        Mat3 Ry(float a) {
-            const float c = std::cos(a), s = std::sin(a);
-            return {{{c, 0, s}, {0, 1, 0}, {-s, 0, c}}};
-        }
-        Mat3 Rz(float a) {
-            const float c = std::cos(a), s = std::sin(a);
-            return {{{c, -s, 0}, {s, c, 0}, {0, 0, 1}}};
-        }
-        Mat3 BedrockRotation(const float r[3]) {
-            constexpr float kRad = 3.14159265358979f / 180.0f;
-            return Mul(Rz(r[2] * kRad), Mul(Ry(-r[1] * kRad), Rx(-r[0] * kRad)));
-        }
-
-        Mat3 TransformRotation(const float r[3]) {
-            constexpr float kRad = 3.14159265358979f / 180.0f;
-            return Mul(Rz(r[2] * kRad), Mul(Ry(r[1] * kRad), Rx(r[0] * kRad)));
-        }
-        void Apply(const Mat3& m, const float pivot[3], float v[3]) {
-            const float d[3] = {v[0] - pivot[0], v[1] - pivot[1], v[2] - pivot[2]};
-            for (int i = 0; i < 3; i++)
-                v[i] = pivot[i] + m[i][0] * d[0] + m[i][1] * d[1] + m[i][2] * d[2];
-        }
+        using block_transform::Apply;
+        using block_transform::BedrockRotation;
+        using block_transform::Identity;
+        using block_transform::Mat3;
+        using block_transform::TransformRotation;
 
         constexpr const char* kFaceNames[6] = {"down", "up", "north", "south", "west", "east"};
         constexpr int kFaceVerts[6][4][3] = {
@@ -86,7 +53,7 @@ namespace perlin {
                     out[i] = v[static_cast<size_t>(i)].real();
         }
 
-        using States = std::vector<std::pair<std::string, BlockPalette::StateValue>>;
+        using States = StateList;
 
         bool EvalAtom(std::string atom, const States& states) {
             auto trim = [](std::string s) {
@@ -119,14 +86,14 @@ namespace perlin {
             const size_t close = atom.find(')', q1);
             std::string rest = close == std::string::npos ? "" : trim(atom.substr(close + 1));
 
-            const BlockPalette::StateValue* sv = nullptr;
+            const StateValue* sv = nullptr;
             for (const auto& [k, v] : states)
                 if (k == name || k == "minecraft:" + name || "minecraft:" + k == name)
                     sv = &v;
             if (!sv)
                 return false;
             if (rest.empty())
-                return sv->kind == BlockPalette::StateValue::String ? !sv->s.empty() : sv->i != 0;
+                return StateNumber(*sv).value_or(PlainStateText(*sv).empty() ? 0 : 1) != 0;
             std::string op;
             for (const char* o : {"==", "!=", ">=", "<=", ">", "<"})
                 if (rest.starts_with(o)) {
@@ -139,13 +106,11 @@ namespace perlin {
             int cmp;
             if (!rhs.empty() && (rhs[0] == '\'' || rhs[0] == '"')) {
                 rhs = rhs.substr(1, rhs.size() >= 2 ? rhs.size() - 2 : 0);
-                const std::string have =
-                    sv->kind == BlockPalette::StateValue::String ? sv->s : std::to_string(sv->i);
+                const std::string have = PlainStateText(*sv);
                 cmp = have.compare(rhs);
             } else {
                 double want = rhs == "true" ? 1 : (rhs == "false" ? 0 : std::atof(rhs.c_str()));
-                const double have =
-                    sv->kind == BlockPalette::StateValue::String ? (sv->s.empty() ? 0 : 1) : sv->i;
+                const double have = StateNumber(*sv).value_or(PlainStateText(*sv).empty() ? 0 : 1);
                 cmp = have < want ? -1 : (have > want ? 1 : 0);
             }
             if (op == "==")
@@ -344,9 +309,9 @@ namespace perlin {
                                   const std::string& packRoot, const BlockGeometry::FetchFn& fetch,
                                   std::string& geometryOut, bool& hasGeometry, bool& hasMaterials,
                                   std::unordered_map<std::string, int>& tiles,
-                                  std::unordered_map<std::string, bool>& dimming,
-                                  std::unordered_map<std::string, std::string>& paths, bool& hasTransform,
-                                  float* rot, float* trans, float* scale) {
+                                  std::unordered_map<std::string, BlockGeometry::MaterialLighting>& lighting,
+                                  std::unordered_map<std::string, BlockGeometry::MaterialTexture>& paths,
+                                  bool& hasTransform, float* rot, float* trans, float* scale) {
         const json::View g = comps["minecraft:geometry"];
         if (g.isString()) {
             geometryOut = g.str();
@@ -359,7 +324,9 @@ namespace perlin {
         if (mi.isObject()) {
             hasMaterials = true;
 
-            const json::View table = mi["materials"].isObject() ? mi["materials"] : mi;
+            // Servers send a table of materials whose missing settings are off. In packs they are on.
+            const bool sent = mi["materials"].isObject();
+            const json::View table = sent ? mi["materials"] : mi;
             for (const auto m : table.members()) {
                 if (!m.value.isObject())
                     continue;
@@ -367,20 +334,29 @@ namespace perlin {
                 const std::string tex = m.value["texture"].str();
                 int tile = 0;
                 auto it = terrain.find(tex);
-                if (it != terrain.end() && (tile = fetch(it->second, packRoot)) != 0)
-                    paths[key] = it->second;
+                if (it != terrain.end() && (tile = fetch({it->second, tex}, packRoot)) != 0)
+                    paths[key] = {it->second, tex};
                 if (!tile) {
 
                     std::string bare = tex;
                     const size_t colon = bare.find(':');
                     if (colon != std::string::npos)
                         bare.erase(0, colon + 1);
-                    tile = fetch("textures/blocks/" + bare, packRoot);
+                    tile = fetch({"textures/blocks/" + bare, tex}, packRoot);
                     if (tile)
-                        paths[key] = "textures/blocks/" + bare;
+                        paths[key] = {"textures/blocks/" + bare, tex};
                 }
                 tiles[key] = tile;
-                dimming[key] = m.value["face_dimming"].boolean(true);
+                auto& light = lighting[key];
+                light.dimming = sent ? (m.value["packed_bools"].integer(0) & 1) != 0
+                                     : m.value["face_dimming"].boolean(true);
+                const auto ao = m.value["ambient_occlusion"];
+                if (sent)
+                    light.aoExponent = 0.0f;
+                if (ao.isBool())
+                    light.aoExponent = ao.boolean() ? 1.0f : 0.0f;
+                else if (ao.isNumber())
+                    light.aoExponent = std::max(0.0f, ao.real());
             }
             if (mi["mappings"].isObject())
                 for (const auto m : mi["mappings"].members()) {
@@ -389,7 +365,7 @@ namespace perlin {
                     const auto target = tiles.find(m.value.str());
                     if (target != tiles.end() && !tiles.contains(m.key)) {
                         tiles[m.key] = target->second;
-                        dimming[m.key] = dimming[m.value.str()];
+                        lighting[m.key] = lighting[m.value.str()];
                         if (const auto path = paths.find(m.value.str()); path != paths.end())
                             paths[m.key] = path->second;
                     }
@@ -474,13 +450,13 @@ namespace perlin {
             Block block;
             ParseComponentSet(def["components"], terrain, packRoot, fetch, block.base.geometry,
                               block.base.hasGeometry, block.base.hasMaterials, block.base.tiles,
-                              block.base.dimming, block.base.paths, block.base.hasTransform, block.base.rot,
+                              block.base.lighting, block.base.paths, block.base.hasTransform, block.base.rot,
                               block.base.trans, block.base.scale);
             bool any = block.base.hasGeometry;
             for (const json::View p : def["permutations"].items()) {
                 Components c;
                 if (ParseComponentSet(p["components"], terrain, packRoot, fetch, c.geometry, c.hasGeometry,
-                                      c.hasMaterials, c.tiles, c.dimming, c.paths, c.hasTransform, c.rot,
+                                      c.hasMaterials, c.tiles, c.lighting, c.paths, c.hasTransform, c.rot,
                                       c.trans, c.scale)) {
                     any = any || c.hasGeometry;
                     block.perms.emplace_back(p["condition"].str(), std::move(c));
@@ -488,7 +464,7 @@ namespace perlin {
             }
             if (!any)
                 continue;
-            CutSheets(block, packRoot, fetch);
+            block.cut = CutSheets(block, packRoot, fetch);
             blocks[id] = std::move(block);
             found++;
         }
@@ -512,7 +488,8 @@ namespace perlin {
         }
     }
 
-    void BlockGeometry::CutSheets(Block& block, const std::string& root, const FetchFn& fetch) const {
+    bool BlockGeometry::CutSheets(Block& block, const std::string& root, const FetchFn& fetch) const {
+        bool complete = true;
         std::vector<const Geometry*> used;
         const auto add = [&](const Components& c) {
             if (!c.hasGeometry)
@@ -520,14 +497,16 @@ namespace perlin {
             auto git = geometries.find(c.geometry);
             if (git == geometries.end() && c.geometry.starts_with("minecraft:"))
                 git = geometries.find(c.geometry.substr(10));
-            if (git != geometries.end() && (git->second.tw > 16 || git->second.th > 16))
+            if (git == geometries.end())
+                complete = false;
+            else if (git->second.tw > 16 || git->second.th > 16)
                 used.push_back(&git->second);
         };
         add(block.base);
         for (const auto& [cond, c] : block.perms)
             add(c);
         if (used.empty())
-            return;
+            return complete;
         const auto cut = [&](Components& c) {
             if (c.paths.empty())
                 return;
@@ -555,21 +534,34 @@ namespace perlin {
                             std::snprintf(crop, sizeof crop, "#%g,%g,%g,%g", cx * 16.0f / g->tw,
                                           cy * 16.0f / g->th, (cx + 1) * 16.0f / g->tw,
                                           (cy + 1) * 16.0f / g->th);
-                            if (const int tile = fetch(path->second + crop, root))
+                            if (const int tile =
+                                    fetch({path->second.path + crop, path->second.atlasTile}, root))
                                 c.cells[key] = tile;
+                            else
+                                complete = false;
                         }
                     }
         };
         cut(block.base);
         for (auto& [cond, c] : block.perms)
             cut(c);
+        return complete;
     }
 
     void BlockGeometry::CutCustomSheets(const std::string& root, const FetchFn& fetch) {
         std::unique_lock lock(mutex);
         for (auto& [name, block] : blocks)
-            CutSheets(block, root, fetch);
-        byId.clear();
+            if (!block.cut) {
+                block.cut = CutSheets(block, root, fetch);
+                ForgetBaked(block);
+            }
+        withoutModel.clear();
+    }
+
+    void BlockGeometry::ForgetBaked(Block& block) {
+        for (const uint16_t id : block.baked)
+            byId.erase(id);
+        block.baked.clear();
     }
 
     std::vector<ModelQuad> BlockGeometry::Bake(const Geometry& g, const Components& c) const {
@@ -579,23 +571,19 @@ namespace perlin {
             v[0] = v[0] / 16.0f + 0.5f;
             v[1] = v[1] / 16.0f;
             v[2] = v[2] / 16.0f + 0.5f;
-            if (c.hasTransform) {
-                const float centre[3] = {0.5f, 0.5f, 0.5f};
-                for (int i = 0; i < 3; i++)
-                    v[i] = centre[i] + (v[i] - centre[i]) * c.scale[i];
-                Apply(blockRot, centre, v);
-                for (int i = 0; i < 3; i++)
-                    v[i] += c.trans[i] / 16.0f;
-            }
+            if (c.hasTransform)
+                block_transform::Place(blockRot, c.trans, c.scale, v);
         };
         std::unordered_map<std::string, const Bone*> byName;
         for (const Bone& b : g.bones)
             byName[b.name] = &b;
 
         for (const Bone& bone : g.bones) {
-            std::vector<const Bone*> chain;
-            for (const Bone* b = &bone; b && chain.size() < 16;) {
-                chain.push_back(b);
+            std::vector<std::pair<const float*, Mat3>> turns;
+            int depth = 0;
+            for (const Bone* b = &bone; b && depth < 16; depth++) {
+                if (b->rot[0] != 0 || b->rot[1] != 0 || b->rot[2] != 0)
+                    turns.emplace_back(b->pivot, BedrockRotation(b->rot));
                 auto it = b->parent.empty() ? byName.end() : byName.find(b->parent);
                 b = it == byName.end() ? nullptr : it->second;
             }
@@ -687,8 +675,10 @@ namespace perlin {
                     q.tint = -1;
                     q.cull = -1;
                     q.light = 0;
-                    auto dit = c.dimming.find(mat);
-                    q.shade = (dit == c.dimming.end() || dit->second) ? 1 : 0;
+                    const auto light = c.lighting.find(tit->first);
+                    if (light != c.lighting.end())
+                        q.aoExponent = light->second.aoExponent;
+                    q.shade = (light == c.lighting.end() || light->second.dimming) ? 1 : 0;
                     float cu[4] = {u0, u0, u1, u1}, cv[4] = {v0, v1, v1, v0};
 
                     if (const int turns = cube.boxUv ? 0 : cube.faces[f].rotation) {
@@ -710,11 +700,8 @@ namespace perlin {
                             p[a] = kFaceVerts[f][i][a] ? hi[a] : lo[a];
                         if (rotated)
                             Apply(cubeRot, cube.pivot, p);
-                        for (const Bone* b : chain) {
-                            const bool br = b->rot[0] != 0 || b->rot[1] != 0 || b->rot[2] != 0;
-                            if (br)
-                                Apply(BedrockRotation(b->rot), b->pivot, p);
-                        }
+                        for (const auto& [pivot, rotation] : turns)
+                            Apply(rotation, pivot, p);
                         place(p);
                         for (int a = 0; a < 3; a++)
                             q.pos[i][a] = p[a];
@@ -753,13 +740,14 @@ namespace perlin {
                 q.tint = -1;
                 q.cull = -1;
                 q.light = 0;
-                const auto dit = c.dimming.find("*");
-                q.shade = (dit == c.dimming.end() || dit->second) ? 1 : 0;
+                const auto dit = c.lighting.find("*");
+                if (dit != c.lighting.end())
+                    q.aoExponent = dit->second.aoExponent;
+                q.shade = (dit == c.lighting.end() || dit->second.dimming) ? 1 : 0;
                 for (int i = 0; i < 4; i++) {
                     float p[3] = {poly.pos[i][0], poly.pos[i][1], poly.pos[i][2]};
-                    for (const Bone* b : chain)
-                        if (b->rot[0] != 0 || b->rot[1] != 0 || b->rot[2] != 0)
-                            Apply(BedrockRotation(b->rot), b->pivot, p);
+                    for (const auto& [pivot, rotation] : turns)
+                        Apply(rotation, pivot, p);
                     place(p);
                     std::copy_n(p, 3, q.pos[i]);
 
@@ -789,13 +777,14 @@ namespace perlin {
         blocks.clear();
         geometries.clear();
         byId.clear();
+        withoutModel.clear();
         loadedPacks.clear();
         terrainKey.clear();
         customTerrain.clear();
     }
 
     bool EvaluateBlockCondition(const std::string& condition, uint16_t localId) {
-        return EvalCondition(condition, BlockPalette::Instance().States(localId));
+        return EvalCondition(condition, BlockRegistry::Instance().States(localId));
     }
 
     void BlockGeometry::AddCustom(const std::string& name, const std::string& definitionJson,
@@ -812,6 +801,10 @@ namespace perlin {
             if (std::ranges::find(loadedPacks, root) == loadedPacks.end()) {
                 loadedPacks.push_back(root);
                 LoadGeometries(root + "/models");
+                for (auto& [other, block] : blocks) {
+                    block.cut = false;
+                    ForgetBaked(block);
+                }
             }
         }
         if (key != terrainKey) {
@@ -841,43 +834,90 @@ namespace perlin {
         Block block;
         ParseComponentSet(root["components"], customTerrain, textureRoot, fetch, block.base.geometry,
                           block.base.hasGeometry, block.base.hasMaterials, block.base.tiles,
-                          block.base.dimming, block.base.paths, block.base.hasTransform, block.base.rot,
+                          block.base.lighting, block.base.paths, block.base.hasTransform, block.base.rot,
                           block.base.trans, block.base.scale);
         bool any = block.base.hasGeometry;
         for (const json::View p : root["permutations"].items()) {
             Components c;
             if (ParseComponentSet(p["components"], customTerrain, textureRoot, fetch, c.geometry,
-                                  c.hasGeometry, c.hasMaterials, c.tiles, c.dimming, c.paths, c.hasTransform,
+                                  c.hasGeometry, c.hasMaterials, c.tiles, c.lighting, c.paths, c.hasTransform,
                                   c.rot, c.trans, c.scale)) {
                 any = any || c.hasGeometry;
                 block.perms.emplace_back(p["condition"].str(), std::move(c));
             }
         }
+        if (const auto known = blocks.find(name); known != blocks.end())
+            ForgetBaked(known->second);
         if (any)
             blocks[name] = std::move(block);
         else
             blocks.erase(name);
-        byId.clear();
+        withoutModel.clear();
+    }
+
+    const BlockGeometry::Geometry* BlockGeometry::ResolveGeometry(const std::string& identifier) const {
+        auto it = geometries.find(identifier);
+        if (it == geometries.end() && identifier.starts_with("minecraft:"))
+            it = geometries.find(identifier.substr(10));
+        if (it == geometries.end())
+            it = geometries.find("minecraft:" + identifier);
+        return it == geometries.end() ? nullptr : &it->second;
+    }
+
+    std::vector<ModelQuad> BlockGeometry::CarriedCube(const std::array<int, 6>& tiles) {
+        if (std::ranges::find(tiles, 0) != tiles.end())
+            return {};
+        std::vector<ModelQuad> faces(tiles.size());
+        for (size_t f = 0; f < tiles.size(); ++f) {
+            auto& quad = faces[f];
+            quad.dir = quad.shadeDir = static_cast<uint8_t>(f);
+            quad.tint = quad.cull = -1;
+            quad.tile = tiles[f];
+            for (int i = 0; i < 4; ++i) {
+                std::copy_n(kFaceVerts[f][i], 3, quad.pos[i]);
+                quad.uv[i][0] = i >= 2 ? 16.0f : 0.0f;
+                quad.uv[i][1] = i == 1 || i == 2 ? 16.0f : 0.0f;
+            }
+        }
+        return faces;
+    }
+
+    std::vector<ModelQuad> BlockGeometry::ItemQuads(const std::string& name, uint32_t runtimeId) {
+        if (runtimeId) {
+            auto& palette = BlockPalette::Instance();
+            const auto local = palette.InternRuntime(static_cast<int32_t>(runtimeId));
+            if (palette.Registry().Name(local) == name) {
+                if (const auto* entry = Find(local))
+                    return entry->quads;
+            }
+        }
+        // Some stacks omit the runtime ID or carry an unrelated block state.
+        std::shared_lock lock(mutex);
+        const auto block = blocks.find(name);
+        if (block == blocks.end() || !block->second.base.hasGeometry)
+            return {};
+        const auto& base = block->second.base;
+        if (const auto* geometry = ResolveGeometry(base.geometry))
+            return Bake(*geometry, base);
+        return {};
     }
 
     const ModelEntry* BlockGeometry::Find(uint16_t localId) {
         std::shared_lock readLock(mutex);
         if (blocks.empty())
             return nullptr;
-        {
-            auto it = byId.find(localId);
-            if (it != byId.end())
-                return it->second;
-        }
-        auto& pal = BlockPalette::Instance();
-        const std::string name = pal.Name(localId);
-        const ModelEntry* result = nullptr;
+        if (const auto it = byId.find(localId); it != byId.end())
+            return it->second;
+        if (withoutModel.contains(localId))
+            return nullptr;
+        const auto& registry = BlockRegistry::Instance();
+        const std::string& name = registry.Name(localId);
         ModelEntry pending;
         bool havePending = false;
         auto bit = blocks.find(name);
         if (bit != blocks.end()) {
             const Block& block = bit->second;
-            const States states = pal.States(localId);
+            const States& states = registry.States(localId);
             Components eff = block.base;
             for (const auto& [cond, comp] : block.perms) {
                 if (!EvalCondition(cond, states))
@@ -896,8 +936,8 @@ namespace perlin {
                     }
                     for (const auto& [k, v] : comp.cells)
                         eff.cells[k] = v;
-                    for (const auto& [k, v] : comp.dimming)
-                        eff.dimming[k] = v;
+                    for (const auto& [k, v] : comp.lighting)
+                        eff.lighting[k] = v;
                 }
                 if (comp.hasTransform) {
                     eff.hasTransform = true;
@@ -909,15 +949,10 @@ namespace perlin {
                 }
             }
             if (eff.hasGeometry) {
-                auto git = geometries.find(eff.geometry);
-                if (git == geometries.end() && eff.geometry.starts_with("minecraft:"))
-                    git = geometries.find(eff.geometry.substr(10));
-                if (git == geometries.end())
-                    git = geometries.find("minecraft:" + eff.geometry);
-                if (git != geometries.end()) {
+                if (const auto* geometry = ResolveGeometry(eff.geometry)) {
                     ModelEntry entry;
                     entry.direct = true;
-                    entry.quads = Bake(git->second, eff);
+                    entry.quads = Bake(*geometry, eff);
                     constexpr size_t kMaxQuadsPerBlock = 160;
                     if (entry.quads.size() > kMaxQuadsPerBlock) {
                         static std::mutex reportMutex;
@@ -962,11 +997,14 @@ namespace perlin {
         }
         readLock.unlock();
         std::unique_lock lock(mutex);
-        if (havePending) {
-            storage.push_back(std::move(pending));
-            result = &storage.back();
+        if (!havePending) {
+            withoutModel.insert(localId);
+            return nullptr;
         }
+        const ModelEntry* result = &storage.emplace_back(std::move(pending));
         byId[localId] = result;
+        if (const auto block = blocks.find(name); block != blocks.end())
+            block->second.baked.push_back(localId);
         return result;
     }
 }

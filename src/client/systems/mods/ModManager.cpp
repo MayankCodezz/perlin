@@ -13,6 +13,7 @@
 #include <iostream>
 #include <random>
 #include <set>
+#include <utility>
 #include "util/Log.hpp"
 #include "util/FileIo.hpp"
 #include "util/ZipFile.hpp"
@@ -27,9 +28,12 @@ namespace perlin::mods {
     using support::SafeRelative;
 
     namespace {
+        constexpr std::chrono::minutes kLongestCompile{2};
+
         struct FoundMod {
-            std::string name;
+            std::string name, archive;
             fs::path wasm, root, manifest;
+            ManifestFile manifestFile;
             fs::file_time_type stamp = fs::file_time_type::min();
             uintmax_t size = 0;
         };
@@ -42,7 +46,32 @@ namespace perlin::mods {
             return ext == ".zip" || ext == ".perlinmod";
         }
 
-        bool ResolveModFolder(fs::path dir, FoundMod& out) {
+        ManifestFile ReadManifestFile(const fs::path& path, const ManifestFile* known) {
+            std::error_code ec;
+            ManifestFile out;
+            out.path = path;
+            out.size = fs::file_size(path, ec);
+            out.stamp = fs::last_write_time(path, ec);
+            // Some file systems count in steps of two seconds.
+            out.settled = !ec && fs::file_time_type::clock::now() - out.stamp > std::chrono::seconds(2);
+            if (known && known->Is(out)) {
+                out.mains = known->mains;
+                return out;
+            }
+            std::ifstream in(path, std::ios::binary);
+            std::string text;
+            file::ReadRest(in, text);
+            json::Value doc;
+            std::string error;
+            if (json::Value::Parse(text, doc, error) && doc.IsObject())
+                for (const char* key : {"main", "entry", "wasm"})
+                    if (const json::Value* v = doc.Find(key); v && v->IsString())
+                        if (fs::path rel; SafeRelative(v->StringOrEmpty(), rel))
+                            out.mains.push_back(std::move(rel));
+            return out;
+        }
+
+        bool ResolveModFolder(fs::path dir, const ManifestFile* known, FoundMod& out) {
             std::error_code ec;
             for (int depth = 0; depth < 3; depth++) {
                 std::vector<fs::path> wasms, subdirs;
@@ -71,46 +100,42 @@ namespace perlin::mods {
                     }
                 fs::path wasm;
                 if (!manifest.empty()) {
-                    std::ifstream in(manifest, std::ios::binary);
-                    std::string text;
-                    file::ReadRest(in, text);
-                    json::Value doc;
-                    std::string error;
-                    if (json::Value::Parse(text, doc, error) && doc.IsObject())
-                        for (const char* key : {"main", "entry", "wasm"})
-                            if (const json::Value* v = doc.Find(key); v && v->IsString()) {
-                                fs::path rel;
-                                if (SafeRelative(v->string, rel) && fs::is_regular_file(dir / rel, ec)) {
-                                    wasm = dir / rel;
-                                    break;
-                                }
-                            }
+                    out.manifestFile = ReadManifestFile(manifest, known);
+                    for (const fs::path& main : out.manifestFile.mains)
+                        if (fs::is_regular_file(dir / main, ec)) {
+                            wasm = dir / main;
+                            break;
+                        }
                 }
                 if (wasm.empty() && !wasms.empty())
                     wasm = wasms.front();
                 if (wasm.empty())
                     return false;
-                if (manifest.empty() && fs::is_regular_file(fs::path(wasm).replace_extension(".json"), ec))
+                if (manifest.empty() && fs::is_regular_file(fs::path(wasm).replace_extension(".json"), ec)) {
                     manifest = fs::path(wasm).replace_extension(".json");
+                    out.manifestFile = ReadManifestFile(manifest, known);
+                }
                 out.root = dir;
                 out.wasm = wasm;
                 out.manifest = manifest;
                 out.size = fs::file_size(wasm, ec);
                 out.stamp = fs::last_write_time(wasm, ec);
                 if (!manifest.empty())
-                    out.stamp = std::max(out.stamp, fs::last_write_time(manifest, ec));
+                    out.stamp = std::max(out.stamp, out.manifestFile.stamp);
                 return true;
             }
             return false;
         }
 
-        bool UnpackModArchive(const fs::path& archive, const fs::path& dest) {
+        bool UnpackModArchive(const fs::path& archive, const fs::path& dest, const std::string& known,
+                              std::string& signature) {
             std::error_code ec;
             const auto stamp = fs::last_write_time(archive, ec);
             const uintmax_t size = fs::file_size(archive, ec);
-            const std::string signature =
-                std::to_string(static_cast<long long>(stamp.time_since_epoch().count())) + ":" +
-                std::to_string(size);
+            signature = std::to_string(static_cast<long long>(stamp.time_since_epoch().count())) + ":" +
+                        std::to_string(size);
+            if (known == signature && fs::is_regular_file(dest / ".source", ec))
+                return true;
             {
                 std::ifstream in(dest / ".source", std::ios::binary);
                 std::string have;
@@ -353,6 +378,7 @@ namespace perlin::mods {
             info.enabled = mod->enabled;
             info.loads = mod->loads;
             info.error = mod->error;
+            info.lastEventId = mod->lastEventId.load(std::memory_order_relaxed);
             info.lastEventMs = mod->lastEventMs.load();
             info.observedEvents = mod->observedEvents.load(std::memory_order_relaxed);
             info.averageEventMs = info.observedEvents
@@ -492,6 +518,11 @@ namespace perlin::mods {
         }
         SaveSettings(mod);
         mod.loaded = false;
+        if (std::exchange(mod.loadingSince, {})) {
+            std::lock_guard gateLock(mod.gate);
+            if (mod.instance)
+                mod.instance->Interrupt();
+        }
         if (mod.thread.joinable()) {
             if (mod.stuck) {
                 std::unique_lock lock(mod.job.mutex);
@@ -524,6 +555,25 @@ namespace perlin::mods {
         commandVersion++;
     }
 
+    std::string ModManager::FindIcon(const Plugin& mod) const {
+        const fs::path base = fs::path(mod.path).replace_extension("");
+        const fs::path root = mod.root.empty() ? fs::path(directory) : fs::path(mod.root);
+        std::vector<fs::path> candidates;
+        fs::path rel;
+        if (!mod.manifestIcon.empty() && SafeRelative(mod.manifestIcon, rel))
+            candidates.push_back(root / rel);
+        candidates.push_back(base.string() + ".png");
+        candidates.push_back(root / "pack_icon.png");
+        candidates.push_back(root / "icon.png");
+        candidates.push_back(fs::path(directory) / (mod.name + ".data") / "pack_icon.png");
+        candidates.push_back(fs::path(directory) / (mod.name + ".data") / "icon.png");
+        std::error_code ec;
+        for (const fs::path& c : candidates)
+            if (fs::is_regular_file(c, ec))
+                return c.string();
+        return {};
+    }
+
     void ModManager::ReadMeta(Plugin& mod) {
         ModInfo meta;
         meta.path = mod.path;
@@ -531,8 +581,6 @@ namespace perlin::mods {
         meta.displayName = mod.name;
         uint32_t permissions = static_cast<uint32_t>(abi::Permission::Storage);
         const fs::path base = fs::path(mod.path).replace_extension("");
-        const fs::path root = mod.root.empty() ? fs::path(directory) : fs::path(mod.root);
-        std::error_code ec;
         std::string manifestIcon;
         std::vector<abi::SettingDef> manifestSettings;
         std::string manifestText;
@@ -543,6 +591,8 @@ namespace perlin::mods {
             else
                 manifestText = EmbeddedManifest(mod.path);
         }
+        PluginDescriptor descriptor;
+        descriptor.id = mod.name;
         if (!manifestText.empty()) {
             const std::string& text = manifestText;
             json::Value json;
@@ -559,6 +609,13 @@ namespace perlin::mods {
                     meta.displayName = get("name");
                 meta.description = get("description");
                 meta.version = get("version");
+                descriptor.version = meta.version;
+                if (const auto* deps = json.Find("dependencies")) {
+                    if (!deps->IsObject())
+                        descriptor.error = "invalid dependencies";
+                    for (const auto& [id, version] : deps->ObjectOrEmpty())
+                        descriptor.dependencies.push_back({id, version.StringOr("")});
+                }
                 meta.author = get("author");
                 meta.website = get("website");
                 if (const json::Value* v = json.Find("priority"))
@@ -569,7 +626,7 @@ namespace perlin::mods {
                 if (const json::Value* list = json.Find("settings"); list && list->IsArray())
                     ParseManifestSettings(*list, manifestSettings);
                 if (const json::Value* list = json.Find("permissions"); list && list->IsArray())
-                    for (const json::Value& item : list->array) {
+                    for (const json::Value& item : list->ArrayOrEmpty()) {
                         const std::string p = item.StringOr("");
                         for (const PermissionName& known : kPermissionNames)
                             if (p == known.name)
@@ -581,23 +638,10 @@ namespace perlin::mods {
             if (permissions & static_cast<uint32_t>(known.bit))
                 meta.permissions.push_back(known.name);
         meta.permissions.push_back("storage");
-        {
-            std::vector<fs::path> candidates;
-            fs::path rel;
-            if (!manifestIcon.empty() && SafeRelative(manifestIcon, rel))
-                candidates.push_back(root / rel);
-            candidates.push_back(base.string() + ".png");
-            candidates.push_back(root / "pack_icon.png");
-            candidates.push_back(root / "icon.png");
-            candidates.push_back(fs::path(directory) / (mod.name + ".data") / "pack_icon.png");
-            candidates.push_back(fs::path(directory) / (mod.name + ".data") / "icon.png");
-            for (const fs::path& c : candidates)
-                if (fs::is_regular_file(c, ec)) {
-                    meta.iconPath = c.string();
-                    break;
-                }
-        }
+        mod.manifestIcon = std::move(manifestIcon);
+        meta.iconPath = FindIcon(mod);
         std::lock_guard lock(mutex);
+        mod.descriptor = std::move(descriptor);
         mod.manifestText = std::move(manifestText);
         mod.settings = std::move(manifestSettings);
         mod.requested = permissions & DangerousMask();
@@ -610,6 +654,14 @@ namespace perlin::mods {
         mod.error.clear();
         mod.revoked = false;
         mod.stuck = false;
+        mod.lastEventId = static_cast<uint32_t>(abi::Event::Load);
+        mod.asyncFrames = false;
+        mod.lastWasTask = false;
+        mod.frameDtAccum = 0;
+        mod.lastFrameAt = {};
+        mod.predictedCostNs = 50000;
+        mod.job.snapshot.reset();
+        mod.job.tasks.clear();
         ReadMeta(mod);
         mod.storage = (fs::path(directory) / (mod.name + ".data")).string();
         LoadKeys(mod);
@@ -624,11 +676,30 @@ namespace perlin::mods {
         Spawn(mod);
         {
             std::lock_guard lock(mod.job.mutex);
-            mod.job.done = false;
+            mod.job.done = mod.job.prepared = mod.job.attended = false;
             mod.job.kind = Plugin::Job::Kind::Load;
         }
         mod.job.wake.notify_all();
+        mod.loadingSince = Clock::now();
+        FinishLoad(mod, std::chrono::milliseconds(200));
+    }
+
+    // Compiling a module can take seconds. The game goes on meanwhile and a later scan comes back.
+    void ModManager::FinishLoad(Plugin& mod, std::chrono::milliseconds patience) {
         std::unique_lock lock(mod.job.mutex);
+        if (!mod.job.finished.wait_for(lock, patience, [&] {
+                return mod.job.prepared || mod.job.done;
+            })) {
+            if (Clock::now() - *mod.loadingSince < kLongestCompile)
+                return;
+            lock.unlock();
+            mod.loadingSince.reset();
+            Revoke(mod, "unresponsive: the plugin did not start");
+            return;
+        }
+        mod.loadingSince.reset();
+        mod.job.attended = true;
+        mod.job.wake.notify_all();
         const bool finished = mod.job.finished.wait_for(lock, std::chrono::milliseconds(4000), [&] {
             return mod.job.done;
         });
@@ -671,21 +742,31 @@ namespace perlin::mods {
             reloadAll = false;
             off = disabled;
         }
+        std::vector<fs::directory_entry> entries;
+        const auto list = [&] {
+            entries.clear();
+            for (const auto& entry : fs::directory_iterator(directory, ec))
+                entries.push_back(entry);
+        };
+        list();
         std::vector<fs::path> loose;
-        for (const auto& entry : fs::directory_iterator(directory, ec))
+        for (const auto& entry : entries)
             if (entry.is_regular_file(ec) && entry.path().extension() == ".wasm")
                 loose.push_back(entry.path());
         for (const fs::path& wasm : loose)
             MoveLooseWasm(directory, wasm);
+        if (!loose.empty())
+            list();
         std::vector<FoundMod> found;
-        for (const auto& entry : fs::directory_iterator(directory, ec)) {
+        for (const auto& entry : entries) {
             const std::string fn = entry.path().filename().string();
             if (fn.starts_with(".") || fn.ends_with(".data"))
                 continue;
             FoundMod f;
             if (entry.is_directory(ec)) {
                 f.name = fn;
-                if (ResolveModFolder(entry.path(), f))
+                const Plugin* known = Find(f.name);
+                if (ResolveModFolder(entry.path(), known ? &known->manifestFile : nullptr, f))
                     found.push_back(std::move(f));
             } else if (entry.is_regular_file(ec) && IsArchive(entry.path())) {
                 f.name = entry.path().stem().string();
@@ -694,7 +775,9 @@ namespace perlin::mods {
                         return o.name == f.name;
                     }))
                     continue;
-                if (UnpackModArchive(entry.path(), unpacked) && ResolveModFolder(unpacked, f))
+                const Plugin* known = Find(f.name);
+                if (UnpackModArchive(entry.path(), unpacked, known ? known->archive : "", f.archive) &&
+                    ResolveModFolder(unpacked, known ? &known->manifestFile : nullptr, f))
                     found.push_back(std::move(f));
             }
         }
@@ -706,7 +789,9 @@ namespace perlin::mods {
                                     return a.name == b.name;
                                 }),
                     found.end());
-        for (const FoundMod& entry : found) {
+        std::vector<const FoundMod*> candidates;
+        std::vector<PluginDescriptor> descriptors;
+        for (FoundMod& entry : found) {
             const std::string name = entry.name;
             present.push_back(name);
             const auto stamp = entry.stamp;
@@ -727,10 +812,13 @@ namespace perlin::mods {
                 mod->manifest = entry.manifest.string();
                 mod->meta.path.clear();
             }
-            const bool first = mod->stamp == fs::file_time_type::min();
             const bool force = all || std::ranges::find(forced, name) != forced.end();
             const bool changed = stamp != mod->stamp || size != mod->size;
-            if (mod->meta.path.empty() || changed || force)
+            const bool sameManifest = entry.manifest.empty() || mod->manifestFile.Is(entry.manifestFile);
+            mod->manifestFile = std::move(entry.manifestFile);
+            mod->archive = std::move(entry.archive);
+            const bool read = mod->meta.path.empty() || changed || force;
+            if (read)
                 ReadMeta(*mod);
             {
                 std::lock_guard lock(mutex);
@@ -739,7 +827,8 @@ namespace perlin::mods {
             mod->enabled = std::ranges::find(off, name) == off.end() && !mod->needsApproval;
             const bool alive = mod->loaded || mod->thread.joinable();
             if (!mod->enabled) {
-                if (alive || mod->stuck)
+                const bool unload = alive || mod->stuck;
+                if (unload)
                     Unload(*mod);
                 if (mod->stuck) {
                     mod->stuck = false;
@@ -751,7 +840,9 @@ namespace perlin::mods {
                     std::lock_guard lock(mutex);
                     mod->error.clear();
                 }
-                ReadMeta(*mod);
+                if (unload || !(read || sameManifest) || mod->meta.size != size ||
+                    mod->meta.iconPath != FindIcon(*mod))
+                    ReadMeta(*mod);
                 continue;
             }
             if (!mod->meta.clientTarget) {
@@ -761,11 +852,30 @@ namespace perlin::mods {
                 mod->size = size;
                 continue;
             }
+            candidates.push_back(&entry);
+            descriptors.push_back(mod->descriptor);
+        }
+        LoadInDependencyOrder(descriptors, [&](size_t i) -> std::string {
+            const auto& entry = *candidates[i];
+            const auto& name = entry.name;
+            auto* mod = Find(name);
+            const auto stamp = entry.stamp;
+            const auto size = entry.size;
+            const bool first = mod->stamp == fs::file_time_type::min();
+            const bool force = all || std::ranges::find(forced, name) != forced.end();
+            const bool changed = stamp != mod->stamp || size != mod->size;
+            if (mod->error.starts_with("dependency: ")) {
+                std::lock_guard lock(mutex);
+                mod->error.clear();
+            }
+            const bool alive = mod->loaded || mod->thread.joinable();
             const bool needLoad =
                 !mod->loaded && mod->error.empty() && !mod->stuck && !mod->thread.joinable();
             const bool reload = force || (changed && (autoReload || first || !mod->loaded));
+            if (!reload && mod->loadingSince)
+                FinishLoad(*mod, {});
             if (!reload && !needLoad)
-                continue;
+                return mod->loaded && !mod->stuck ? "" : "load failed";
             if (reload && !first)
                 Log("mods", "{}{}", name, (force ? " reloading" : " changed, reloading"));
             if (alive || mod->stuck) {
@@ -793,6 +903,16 @@ namespace perlin::mods {
             mod->stamp = stamp;
             mod->size = size;
             Load(*mod);
+            return mod->loaded && !mod->stuck ? "" : "load failed";
+        });
+        for (const auto& descriptor : descriptors) {
+            if (descriptor.error.empty() || descriptor.error == "load failed")
+                continue;
+            auto* mod = Find(descriptor.id);
+            if (mod->loaded || mod->thread.joinable())
+                Unload(*mod);
+            std::lock_guard lock(mutex);
+            mod->error = "dependency: " + descriptor.error;
         }
         std::vector<std::unique_ptr<Plugin>> gone;
         {

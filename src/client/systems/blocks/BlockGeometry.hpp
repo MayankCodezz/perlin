@@ -1,6 +1,7 @@
 #pragma once
 #include "client/systems/blocks/BlockModels.hpp"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -9,6 +10,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace perlin::json {
@@ -21,7 +23,16 @@ namespace perlin {
         friend struct MesherTestAccess;
 
     public:
-        using FetchFn = std::function<int(const std::string& relPath, const std::string& root)>;
+        struct MaterialLighting {
+            bool dimming = true;
+            float aoExponent = -1.0f;
+        };
+
+        // The same image can have different animation sequences under different atlas names.
+        struct MaterialTexture {
+            std::string path, atlasTile;
+        };
+        using FetchFn = std::function<int(const MaterialTexture& texture, const std::string& root)>;
 
         void ScanPack(const std::string& packRoot, const std::string& blocksDir, const FetchFn& fetch);
         void AddCustom(const std::string& name, const std::string& definitionJson,
@@ -34,12 +45,18 @@ namespace perlin {
             std::shared_lock lock(mutex);
             return blocks.empty();
         }
+        bool Has(const std::string& name) const {
+            std::shared_lock lock(mutex);
+            return blocks.contains(name);
+        }
         size_t Count() const {
             std::shared_lock lock(mutex);
             return blocks.size();
         }
 
         const ModelEntry* Find(uint16_t localId);
+        static std::vector<ModelQuad> CarriedCube(const std::array<int, 6>& tiles);
+        std::vector<ModelQuad> ItemQuads(const std::string& name, uint32_t runtimeId);
 
     private:
         struct Cube {
@@ -77,9 +94,9 @@ namespace perlin {
             std::string geometry;
             bool hasMaterials = false;
             std::unordered_map<std::string, int> tiles;
-            std::unordered_map<std::string, bool> dimming;
+            std::unordered_map<std::string, MaterialLighting> lighting;
 
-            std::unordered_map<std::string, std::string> paths;
+            std::unordered_map<std::string, MaterialTexture> paths;
             std::unordered_map<std::string, int> cells;
             bool hasTransform = false;
             float rot[3] = {0, 0, 0}, trans[3] = {0, 0, 0}, scale[3] = {1, 1, 1};
@@ -87,12 +104,18 @@ namespace perlin {
         struct Block {
             Components base;
             std::vector<std::pair<std::string, Components>> perms;
+            bool cut = false; // every part of its sheets has a tile
+            std::vector<uint16_t> baked;
         };
 
         void LoadGeometries(const std::string& dir);
-        void CutSheets(Block& block, const std::string& root, const FetchFn& fetch) const;
+        // The states of a block that changes are baked again.
+        void ForgetBaked(Block& block);
+        // False when a geometry or a tile is still missing.
+        bool CutSheets(Block& block, const std::string& root, const FetchFn& fetch) const;
         static void ReadPolyMesh(json::View mesh, Bone& bone);
         std::vector<ModelQuad> Bake(const Geometry& g, const Components& c) const;
+        const Geometry* ResolveGeometry(const std::string& identifier) const;
 
         std::unordered_map<std::string, Geometry> geometries;
         std::unordered_map<std::string, Block> blocks;
@@ -102,6 +125,7 @@ namespace perlin {
         std::string terrainKey;
         std::unordered_map<std::string, std::string> customTerrain;
         std::unordered_map<uint16_t, const ModelEntry*> byId;
+        std::unordered_set<uint16_t> withoutModel;
         std::deque<ModelEntry> storage;
     };
 

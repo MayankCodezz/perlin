@@ -13,30 +13,35 @@ target_include_directories(Perlin PRIVATE
     "${glm_SOURCE_DIR}"
 )
 if(NOT EMSCRIPTEN)
-    target_include_directories(Perlin PRIVATE "${httplib_SOURCE_DIR}" "${libdatachannel_SOURCE_DIR}/include")
+    target_include_directories(Perlin PRIVATE "${libdatachannel_SOURCE_DIR}/include")
 endif()
 
-target_compile_definitions(Perlin PRIVATE PERLIN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" PERLIN_VERSION="${PROJECT_VERSION}"
+# Keep version bumps out of the compiler command for unrelated objects.
+configure_file(cmake/ReleaseVersion.hpp.in generated/version/PerlinReleaseVersion.hpp @ONLY)
+target_include_directories(Perlin PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/version")
+target_compile_definitions(Perlin PRIVATE PERLIN_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     GLM_FORCE_DEPTH_ZERO_TO_ONE
     OPENSSL_SUPPRESS_DEPRECATED
 )
-if(NOT EMSCRIPTEN)
-    target_compile_definitions(Perlin PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+
+if(PERLIN_WASM3)
+    target_compile_definitions(Perlin PRIVATE PERLIN_WASM3)
 endif()
-# Bedrock's HTTP stack never sends "Expect: 100-continue". Some signaling
-# servers answer such a request early and close it, which cpp-httplib then
-# reports as a read failure instead of the server's response.
-target_compile_definitions(Perlin PRIVATE CPPHTTPLIB_EXPECT_100_THRESHOLD=0)
 
 if(WIN32)
     target_compile_definitions(Perlin PRIVATE _WIN32_WINNT=0x0A00)
+    # The Direct3D shader compiler recurses deeply on the path tracing shaders and overflows the
+    # default 1 MB stack. Threads take this size too. It is only reserved, not committed.
+    target_link_options(Perlin PRIVATE /STACK:67108864)
 endif()
 
 target_link_libraries(Perlin PRIVATE
     perlin_glslang perlin_spirv_cross
     ${PERLIN_WASM_ENGINE}
+    perlin_common
     perlin_protocol
-    glaze::glaze
+    jsonui::jsonui
+    molang::molang
     miniz
     OpenSSL::Crypto
     Threads::Threads
@@ -44,6 +49,10 @@ target_link_libraries(Perlin PRIVATE
     perlin_gpu
 )
 add_dependencies(Perlin perlin_shader_pack)
+if(PERLIN_MIMALLOC)
+    target_link_libraries(Perlin PRIVATE mimalloc-static)
+    target_compile_definitions(Perlin PRIVATE PERLIN_MIMALLOC=1)
+endif()
 if(NOT EMSCRIPTEN)
     target_link_libraries(Perlin PRIVATE datachannel-static OpenSSL::SSL)
 endif()
@@ -82,7 +91,7 @@ if(EMSCRIPTEN)
         target_link_libraries(perlin_gpu PRIVATE perlin_web_tint)
         target_compile_definitions(perlin_gpu PRIVATE PERLIN_HAS_TINT_TRANSLATOR=1)
         if(PERLIN_WEB_TINT_SELFTEST)
-            add_executable(perlin_tint_selftest tests/web_java_shader_translator_cli.cpp)
+            add_executable(perlin_tint_selftest tests/core/web_java_shader_translator_cli.cpp)
             set_target_properties(perlin_tint_selftest PROPERTIES SUFFIX ".js")
             target_link_libraries(perlin_tint_selftest PRIVATE perlin_web_tint)
             target_link_options(perlin_tint_selftest PRIVATE -sENVIRONMENT=node -sNODERAWFS=1
@@ -110,18 +119,15 @@ elseif(PERLIN_UWP)
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_RUNTIME_DLLS:Perlin> "${CMAKE_BINARY_DIR}/uwp-stage"
         DEPENDS Perlin perlin_uwp_api_check COMMAND_EXPAND_LISTS VERBATIM)
 elseif(WIN32)
-    target_link_libraries(Perlin PRIVATE ws2_32 crypt32 dbghelp advapi32 user32 gdi32 bcrypt iphlpapi winhttp)
+    target_link_libraries(Perlin PRIVATE ws2_32 crypt32 dbghelp advapi32 user32 gdi32 bcrypt iphlpapi winhttp shell32)
 elseif(PERLIN_IOS)
 
     set(PERLIN_IOS_OBJC "${CMAKE_CURRENT_SOURCE_DIR}/src/client/platform/ios/DocumentPicker.mm")
     target_sources(Perlin PRIVATE "${PERLIN_IOS_OBJC}")
     set_source_files_properties("${PERLIN_IOS_OBJC}" PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
-    target_link_libraries(Perlin PRIVATE "-framework Security" "-framework CoreFoundation" "-framework Foundation"
+    target_link_libraries(Perlin PRIVATE "-framework Foundation"
         "-framework UIKit" "-framework QuartzCore" "-framework Metal" "-framework GameController" "-framework AVFoundation"
         "-framework UniformTypeIdentifiers")
-elseif(APPLE)
-    target_link_libraries(Perlin PRIVATE "-framework Security" "-framework CoreFoundation")
-    target_compile_definitions(Perlin PRIVATE CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN)
 elseif(ANDROID)
     target_link_libraries(Perlin PRIVATE log android)
     if(PERLIN_ANDROID_ARM32)

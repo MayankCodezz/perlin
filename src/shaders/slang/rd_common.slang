@@ -3,6 +3,9 @@
 
 float dynamicLevel(vec3 rel)
 {
+    // Camera-relative sphere covers the entire active light set.
+    [branch] if (u_camera.w > 0.0 && dot(rel, rel) > u_camera.w)
+        return 0.0;
     float best = 0.0;
     // The count is uniform across the draw: do not evaluate inactive lights.
     int count = clamp(int(floor(u_dynParams.y + 0.5)), 0, 8);
@@ -58,14 +61,4 @@ float rdFog(vec3 relative)
     return rdFogDistances(length(relative), max(length(relative.xz), abs(relative.y)));
 }
 
-// Shared by every built-in terrain vertex shader and the terrain depth
-// prepass. The prepass and the equal-depth colour pass must agree bit for
-// bit, so the clip position is computed by one `precise` expression that
-// the compiler may not contract or reassociate differently per program.
-vec4 rdTerrainClip(vec3 position, out vec3 relative)
-{
-    precise vec3 rel = position - u_camera.xyz;
-    precise vec4 clip = mul(u_terrainClipFromRelative, vec4(rel, 1.0));
-    relative = rel;
-    return clip;
-}
+#include "terrain_clip.slang"

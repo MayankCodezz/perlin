@@ -10,12 +10,21 @@
 #include <string_view>
 
 namespace perlin::ui {
-    SceneNode& SceneBuilder::Add(SceneNode node) {
-        Current().push_back(std::move(node));
-        return Current().back();
+    SceneNode& SceneBuilder::Add(SceneNode&& node) {
+        return Current().emplace_back(std::move(node));
     }
 
-    SceneNode& SceneBuilder::Begin(SceneNode node) {
+    SceneNode& SceneBuilder::Add(const SceneNode& node) {
+        return Current().emplace_back(node);
+    }
+
+    SceneNode& SceneBuilder::Begin() {
+        SceneNode& added = Add();
+        stack.push_back(&added.children);
+        return added;
+    }
+
+    SceneNode& SceneBuilder::Begin(SceneNode&& node) {
         SceneNode& added = Add(std::move(node));
         stack.push_back(&added.children);
         return added;
@@ -121,6 +130,12 @@ namespace perlin::ui {
                 out += "kind=" + std::to_string(n.kind);
                 if (!n.id.empty())
                     out += " id=" + n.id;
+                if (const auto* slot = std::get_if<SlotRef>(&n.target))
+                    out += " slot=" + std::to_string(static_cast<int>(slot->part)) + ":" +
+                           std::to_string(slot->index);
+                else if (const auto* control = std::get_if<ControlRef>(&n.target))
+                    out += " control=" + std::to_string(static_cast<int>(control->kind)) + ":" +
+                           std::to_string(control->index);
                 if (!n.cls.empty())
                     out += " cls=" + n.cls;
                 out += " x=" + SceneNumber(n.x) + " y=" + SceneNumber(n.y) + " w=" + SceneNumber(n.w) +
@@ -168,6 +183,12 @@ namespace perlin::ui {
     bool SceneHasId(const SceneDoc& doc, const std::string& id, bool prefix) {
         return AnyScene(doc, [&](const SceneNode& n) {
             return prefix ? n.id.starts_with(id) : n.id == id;
+        });
+    }
+
+    bool SceneHasTarget(const SceneDoc& doc, const SceneTarget& target) {
+        return AnyScene(doc, [&](const SceneNode& n) {
+            return n.target == target;
         });
     }
 

@@ -1,11 +1,17 @@
 #include <vector>
 #include "client/systems/javashaders/ProgramSet.hpp"
+#include "client/systems/javashaders/Lines.hpp"
 #include "util/Strings.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
+#include <iomanip>
+#include <locale>
 #include <sstream>
+#include <string_view>
+#include <iterator>
 
 namespace perlin::jshader {
     namespace {
@@ -168,6 +174,8 @@ namespace perlin::jshader {
                                                  "shadowHardwareFiltering",
                                                  "shadowHardwareFiltering0",
                                                  "shadowHardwareFiltering1",
+                                                 "shadowtexMipmap",
+                                                 "shadowtexNearest",
                                                  "shadowtex0Mipmap",
                                                  "shadowtex1Mipmap",
                                                  "shadowtex0Nearest",
@@ -288,13 +296,13 @@ namespace perlin::jshader {
     void ShaderPackInstance::Reload(OptionValues values) {
         overrides = std::move(values);
         cache.clear();
-        existsCache.clear();
         enabledCache.clear();
         chainCache.clear();
         directivesLoaded = false;
         directives = {};
         firstError.clear();
         ScanOptions();
+        ListPrograms();
         LoadProperties();
         LoadIdTables();
         LoadLang();
@@ -336,10 +344,10 @@ namespace perlin::jshader {
         dimensionToken = token;
         dimension = folder;
         cache.clear();
-        existsCache.clear();
         enabledCache.clear();
         chainCache.clear();
         directivesLoaded = false;
+        ListPrograms();
     }
 
     namespace {
@@ -369,32 +377,30 @@ namespace perlin::jshader {
                 bool value;
             };
             std::vector<Frame> stack;
-            std::istringstream in(text);
-            std::string raw;
-            while (std::getline(in, raw)) {
-                const std::string line = str::Trim(raw);
-                if (line.empty() || line[0] != '#')
-                    continue;
-                const std::string body = str::Trim(line.substr(1));
+            ForEachLine(text, [&](std::string_view raw) {
+                const std::string_view line = str::TrimView(raw);
+                if (!line.starts_with('#'))
+                    return;
+                const std::string_view body = str::TrimView(line.substr(1));
                 size_t k = 0;
                 while (k < body.size() && std::isalpha(static_cast<unsigned char>(body[k])))
                     k++;
-                const std::string dir = body.substr(0, k);
-                std::string rest = str::Trim(body.substr(k));
-                if (const size_t c = rest.find("//"); c != std::string::npos)
-                    rest = str::Trim(rest.substr(0, c));
+                const std::string_view dir = body.substr(0, k);
+                const std::string_view rest =
+                    str::TrimView(body.substr(k, std::min(body.find("//", k), body.size()) - k));
                 if (dir == "if" || dir == "ifdef" || dir == "ifndef") {
-                    std::string expr = rest;
+                    std::string expr(rest);
                     if (dir == "ifdef")
-                        expr = "defined " + rest;
+                        expr.insert(0, "defined ");
                     else if (dir == "ifndef")
-                        expr = "!defined " + rest;
+                        expr.insert(0, "!defined ");
                     const bool ok = EngineOnlyCondition(expr, engine);
                     stack.push_back({ok, ok && EvalCondition(expr, engine) != 0});
                 } else if (dir == "elif") {
                     if (!stack.empty()) {
-                        const bool ok = EngineOnlyCondition(rest, engine);
-                        stack.back() = {ok, ok && EvalCondition(rest, engine) != 0};
+                        const std::string expr(rest);
+                        const bool ok = EngineOnlyCondition(expr, engine);
+                        stack.back() = {ok, ok && EvalCondition(expr, engine) != 0};
                     }
                 } else if (dir == "else") {
                     if (!stack.empty())
@@ -410,27 +416,90 @@ namespace perlin::jshader {
                     while (e < rest.size() &&
                            (std::isalnum(static_cast<unsigned char>(rest[e])) || rest[e] == '_'))
                         e++;
-                    if (all && e > 0 && str::Trim(rest.substr(e)).empty())
-                        out[rest.substr(0, e)] = "";
+                    if (all && e > 0 && str::TrimView(rest.substr(e)).empty())
+                        out[std::string(rest.substr(0, e))] = "";
                 }
-            }
+            });
         }
     }
 
     void ShaderPackInstance::ScanOptions() {
         options.clear();
+        declaredValues.clear();
+        std::string properties;
+        if (pack->Read("shaders.properties", properties)) {
+            const auto settings = ParseProperties(properties, {}, false);
+            const auto optionName = [](std::string_view name) {
+                return !name.empty() && std::ranges::all_of(name, [](unsigned char c) {
+                    return std::isalnum(c) || c == '_';
+                });
+            };
+            for (const auto& [key, value] : settings.entries) {
+                if (!key.ends_with(".values"))
+                    continue;
+                const std::string name = key.substr(0, key.size() - 7);
+                if (!optionName(name))
+                    continue;
+                auto words = SplitWords(value);
+                if (!words.empty())
+                    declaredValues[name] = std::move(words);
+            }
+            for (const std::string& name : SplitWords(settings.Get("sliders"))) {
+                if (declaredValues.contains(name) || !optionName(name))
+                    continue;
+                const std::string defaultText = settings.Get(name);
+                const std::string minText = settings.Get(name + ".min");
+                const std::string maxText = settings.Get(name + ".max");
+                const std::string literals = defaultText + minText + maxText;
+                if (literals.find_first_not_of("0123456789.+-eE") != std::string::npos)
+                    continue;
+                const auto initial = str::ParseDouble(defaultText);
+                const auto lower = str::ParseDouble(minText);
+                const auto upper = str::ParseDouble(maxText);
+                if (!initial || !lower || !upper || !std::isfinite(*initial) || !std::isfinite(*lower) ||
+                    !std::isfinite(*upper) || *lower >= *upper || *initial < *lower || *initial > *upper)
+                    continue;
+                const bool integer = literals.find_first_of(".eE") == std::string::npos;
+                std::map<double, std::string> ticks{{*initial, defaultText}};
+                constexpr int kIntervals = 20;
+                for (int i = 0; i <= kIntervals; ++i) {
+                    const double number = std::lerp(*lower, *upper, static_cast<double>(i) / kIntervals);
+                    std::ostringstream value;
+                    value.imbue(std::locale::classic());
+                    const double tick = integer ? std::round(number) : number;
+                    if (integer) {
+                        value << std::fixed << std::setprecision(0) << tick;
+                    } else {
+                        value << std::setprecision(7) << tick;
+                    }
+                    std::string literal = value.str();
+                    if (!integer && literal.find_first_of(".eE") == std::string::npos)
+                        literal += ".0";
+                    ticks.try_emplace(tick, std::move(literal));
+                }
+                auto& values = declaredValues[name];
+                for (const auto& [number, literal] : ticks)
+                    if (std::ranges::find(values, literal) == values.end())
+                        values.push_back(literal);
+            }
+        }
         MacroMap guardedDefines;
         IncludeContext ctx;
         ctx.pack = pack.get();
         ctx.options = &options;
+        ctx.declaredValues = &declaredValues;
         std::vector<std::pair<std::string, std::string>> sources;
-        for (const std::string& file : pack->List("")) {
+        shaderFiles.clear();
+        const auto files = pack->List("");
+        shaderFiles.insert(files.begin(), files.end());
+        for (const std::string& file : files) {
             const size_t dot = file.find_last_of('.');
             if (dot == std::string::npos)
                 continue;
             const std::string ext = file.substr(dot);
             if (ext != ".fsh" && ext != ".vsh" && ext != ".gsh" && ext != ".csh" && ext != ".glsl" &&
-                ext != ".settings" && ext != ".h" && ext != ".inc" && ext != ".sh")
+                ext != ".settings" && ext != ".h" && ext != ".inc" && ext != ".sh" && ext != ".tcs" &&
+                ext != ".tes")
                 continue;
             std::string text;
             if (pack->Read(file, text)) {
@@ -457,7 +526,11 @@ namespace perlin::jshader {
                 break;
             }
             default:
-                macros[o.name] = ov != overrides.end() ? ov->second : o.defaultValue;
+                macros[o.name] =
+                    ov != overrides.end() && (!declaredValues.contains(o.name) ||
+                                              std::ranges::find(o.values, ov->second) != o.values.end())
+                        ? ov->second
+                        : o.defaultValue;
                 break;
             }
         }
@@ -526,12 +599,17 @@ namespace perlin::jshader {
             return s;
         };
         std::set<std::string> optional;
-        for (const std::string& f : SplitWords(rawProps.Get("iris.features.optional")))
+        for (const std::string& f : SplitWords(props.Get("iris.features.optional")))
             optional.insert(upper(f));
-        for (const std::string& f : SplitWords(rawProps.Get("iris.features.required"))) {
+        for (const std::string& f : SplitWords(props.Get("iris.features.required"))) {
             const std::string u = upper(f);
-            if (!engineAll.contains("IRIS_FEATURE_" + u))
-                missingFeatures.push_back(u);
+            if (!engineAll.contains("IRIS_FEATURE_" + u)) {
+                if (std::ranges::find(missingFeatures, u) == missingFeatures.end())
+                    missingFeatures.push_back(u);
+            } else {
+                // Required supported features must also be advertised to GLSL.
+                optional.insert(u);
+            }
         }
         for (auto it = engineMacros.begin(); it != engineMacros.end();) {
             if (it->first.starts_with("IRIS_FEATURE_")) {
@@ -558,6 +636,9 @@ namespace perlin::jshader {
             firstError = "the pack needs features this renderer lacks:";
             for (const std::string& f : missingFeatures)
                 firstError += " " + f;
+            if (std::find(missingFeatures.begin(), missingFeatures.end(), "TESSELLATION_SHADERS") !=
+                missingFeatures.end())
+                firstError += " (requires a supported native tessellation backend)";
         }
     }
 
@@ -621,8 +702,11 @@ namespace perlin::jshader {
     }
 
     std::string ShaderPackInstance::Lang(const std::string& key, const std::string& locale) const {
-        for (const std::string& l : {locale, std::string("en_US"), std::string("en_us")}) {
-            const auto it = lang.find(l);
+        static const std::string fallbacks[] = {"en_US", "en_us"};
+        for (const std::string* l : {&locale, &fallbacks[0], &fallbacks[1]}) {
+            if (l != &locale && *l == locale)
+                continue;
+            const auto it = lang.find(*l);
             if (it == lang.end())
                 continue;
             const auto v = it->second.find(key);
@@ -635,20 +719,39 @@ namespace perlin::jshader {
     std::string ShaderPackInstance::FindFile(const std::string& base, const char* ext) const {
         if (!dimension.empty()) {
             const std::string inDim = dimension + "/" + base + ext;
-            if (pack->Exists(inDim))
+            if (shaderFiles.contains(inDim))
                 return inDim;
         }
         const std::string root = base + ext;
-        return pack->Exists(root) ? root : std::string();
+        return shaderFiles.contains(root) ? root : std::string();
+    }
+
+    void ShaderPackInstance::ListPrograms() {
+        programNames.clear();
+        const std::string inDimension = dimension + "/";
+        const auto add = [&](std::string_view file) {
+            const size_t dot = file.find_last_of('.');
+            if (dot == std::string_view::npos)
+                return;
+            const std::string_view ext = file.substr(dot);
+            const std::string_view base = file.substr(0, dot);
+            if (ext != ".fsh" && ext != ".vsh" && ext != ".csh" && ext != ".tcs" && ext != ".tes")
+                return;
+            programNames.emplace(base);
+            // Iris permits compute-only numbered/lettered passes without a base stage.
+            if (ext == ".csh" && base.size() >= 2 && base[base.size() - 2] == '_' && base.back() >= 'a' &&
+                base.back() <= 'z')
+                programNames.emplace(base.substr(0, base.size() - 2));
+        };
+        for (const std::string& file : shaderFiles) {
+            add(file);
+            if (!dimension.empty() && file.starts_with(inDimension))
+                add(std::string_view(file).substr(inDimension.size()));
+        }
     }
 
     bool ShaderPackInstance::ProgramExists(const std::string& name) const {
-        if (const auto it = existsCache.find(name); it != existsCache.end())
-            return it->second;
-        const bool exists = !FindFile(name, ".fsh").empty() || !FindFile(name, ".vsh").empty() ||
-                            !FindFile(name, ".csh").empty();
-        existsCache[name] = exists;
-        return exists;
+        return programNames.contains(name);
     }
 
     bool ShaderPackInstance::ProgramEnabled(const std::string& name) const {
@@ -687,19 +790,28 @@ namespace perlin::jshader {
         return out;
     }
 
+    // The files read for one or more programs and the active fragment code of the last one.
+    struct ShaderPackInstance::Loading {
+        IncludeContext includes;
+        std::string activeFragment;
+        MacroMap fragmentMacros;
+    };
+
     std::shared_ptr<ProgramSource> ShaderPackInstance::Program(const std::string& name) {
+        Loading loading;
+        return Program(name, loading);
+    }
+
+    std::shared_ptr<ProgramSource> ShaderPackInstance::Program(const std::string& name, Loading& loading) {
         const auto it = cache.find(name);
         if (it != cache.end())
             return it->second;
-        auto program = Load(name);
+        auto program = Load(name, loading);
         cache[name] = program;
         return program;
     }
 
-    static void ParseDrawBuffers(const std::string& text, MacroMap macros, ProgramSource& out) {
-        if (!text.contains("DRAWBUFFERS") && !text.contains("RENDERTARGETS"))
-            return;
-        const std::string active = ResolveConditionals(text, macros);
+    static void ParseDrawBuffers(const std::string& active, ProgramSource& out) {
         size_t pos = 0;
         std::vector<int> result;
         bool found = false;
@@ -746,7 +858,7 @@ namespace perlin::jshader {
         }
     }
 
-    std::shared_ptr<ProgramSource> ShaderPackInstance::Load(const std::string& name) {
+    std::shared_ptr<ProgramSource> ShaderPackInstance::Load(const std::string& name, Loading& loading) {
         auto program = std::make_shared<ProgramSource>();
         program->name = name;
         std::string use = name;
@@ -754,20 +866,56 @@ namespace perlin::jshader {
             if (ProgramExists(use))
                 break;
             const std::string fb = FallbackFor(use);
-            if (fb.empty())
+            if (fb.empty()) {
+                // A pack can define only selected g-buffer stages. Minecraft's
+                // default draw still takes place if its entire fallback chain is absent.
+                // Do not replace a present-but-invalid shader or invent post-process passes.
+                if (!name.starts_with("gbuffers_"))
+                    return program;
+                const bool untextured =
+                    name == "gbuffers_basic" || name == "gbuffers_line" || name == "gbuffers_skybasic";
+                program->sourceName = "builtin_fixed_function";
+                program->found = true;
+                program->vertex.text = R"(#version 330 compatibility
+varying vec4 perlinFallbackColor;
+varying vec2 perlinFallbackUv;
+void main() {
+    gl_Position = ftransform();
+    perlinFallbackColor = gl_Color;
+    perlinFallbackUv = gl_MultiTexCoord0.xy;
+}
+)";
+                program->fragment.text = untextured ? R"(#version 330 compatibility
+varying vec4 perlinFallbackColor;
+void main() { gl_FragData[0] = perlinFallbackColor; }
+)"
+                                                    : R"(#version 330 compatibility
+uniform sampler2D gtexture;
+varying vec4 perlinFallbackColor;
+varying vec2 perlinFallbackUv;
+void main() { gl_FragData[0] = texture2D(gtexture, perlinFallbackUv) * perlinFallbackColor; }
+)";
+                program->drawBuffers = {0};
+                program->hasDrawBuffersTag = true;
                 return program;
+            }
             use = fb;
         }
         if (!ProgramExists(use))
             return program;
+        if (use != name) {
+            *program = *Program(use, loading);
+            program->name = name;
+            program->colorMips = {};
+            return program;
+        }
         program->sourceName = use;
         program->found = true;
 
-        IncludeContext ctx;
+        IncludeContext& ctx = loading.includes;
         ctx.pack = pack.get();
         ctx.overrides = &overrides;
-        std::vector<ShaderOption> scratch;
-        ctx.options = &scratch;
+        ctx.declaredValues = &declaredValues;
         auto expand = [&](const char* ext, ExpandedSource& out) {
             const std::string file = FindFile(use, ext);
             if (file.empty())
@@ -778,8 +926,16 @@ namespace perlin::jshader {
         };
         expand(".vsh", program->vertex);
         expand(".gsh", program->geometry);
+        program->hasTessControlFile = !FindFile(use, ".tcs").empty();
+        program->hasTessEvaluationFile = !FindFile(use, ".tes").empty();
+        expand(".tcs", program->tessControl);
+        expand(".tes", program->tessEvaluation);
         expand(".fsh", program->fragment);
-        ParseDrawBuffers(program->fragment.text, engineMacros, *program);
+        if (str::ContainsAny(program->fragment.text, {"DRAWBUFFERS", "RENDERTARGETS"})) {
+            loading.fragmentMacros = engineMacros;
+            loading.activeFragment = ResolveConditionals(program->fragment.text, loading.fragmentMacros);
+            ParseDrawBuffers(loading.activeFragment, *program);
+        }
         const std::string csh = FindFile(use, ".csh");
         if (!csh.empty()) {
             program->compute.emplace_back();
@@ -791,6 +947,9 @@ namespace perlin::jshader {
                 continue;
             program->compute.push_back(ExpandIncludes(ctx, file));
         }
+        for (const auto& compute : program->compute)
+            if (!compute.ok && firstError.empty())
+                firstError = compute.error;
         return program;
     }
 
@@ -807,23 +966,30 @@ namespace perlin::jshader {
             for (const std::string& n : PassChain(base))
                 names.push_back(n);
         names.push_back("final");
+        Loading loading;
         for (const std::string& n : names) {
             if (!ProgramExists(n))
                 continue;
-            auto src = Program(n);
-            std::vector<const ExpandedSource*> parts{&src->fragment, &src->vertex};
+            loading.activeFragment.clear();
+            auto src = Program(n, loading);
+            std::vector<const ExpandedSource*> parts{&src->fragment, &src->vertex, &src->geometry,
+                                                     &src->tessControl, &src->tessEvaluation};
             for (const auto& c : src->compute)
                 parts.push_back(&c);
             for (const ExpandedSource* part : parts) {
                 if (part->text.empty())
                     continue;
-                MacroMap local = engineMacros;
-                const std::string active = ResolveConditionals(part->text, local);
-                std::istringstream in(active);
-                std::string line;
-                while (std::getline(in, line)) {
-                    const std::string t = str::Trim(line);
-
+                const bool resolved = part == &src->fragment && !loading.activeFragment.empty();
+                MacroMap local = resolved ? std::move(loading.fragmentMacros) : engineMacros;
+                const std::string active =
+                    resolved ? std::move(loading.activeFragment) : ResolveConditionals(part->text, local);
+                const bool tagged = str::ContainsAny(active, {"SHADOWRES:", "SHADOWHPL:", "SHADOWFOV:"});
+                ForEachLine(active, [&](std::string_view line) {
+                    const std::string_view view = str::TrimView(line);
+                    const bool constant = view.starts_with("const ");
+                    if (!constant && !tagged)
+                        return;
+                    const std::string t(view);
                     for (const auto& [tag, name] :
                          {std::pair{"SHADOWRES:", "shadowMapResolution"},
                           std::pair{"SHADOWHPL:", "shadowDistance"}, std::pair{"SHADOWFOV:", "shadowMapFov"}})
@@ -832,22 +998,42 @@ namespace perlin::jshader {
                             const size_t end = t.find_first_of(" */", from);
                             directives.constants[name] = str::Trim(t.substr(from, end - from));
                         }
-                    if (!t.starts_with("const "))
-                        continue;
+                    if (!constant)
+                        return;
                     const size_t eq = t.find('=');
                     const size_t semi = t.find(';', eq == std::string::npos ? 0 : eq);
                     if (eq == std::string::npos || semi == std::string::npos)
-                        continue;
+                        return;
                     const std::string left = str::Trim(t.substr(6, eq - 6));
                     const size_t sp = left.find_last_of(" \t");
                     if (sp == std::string::npos)
-                        continue;
+                        return;
                     const std::string var = str::Trim(left.substr(sp + 1));
                     if (!IsDirectiveName(var))
-                        continue;
-                    directives.constants[var] =
+                        return;
+                    const std::string value =
                         SubstituteMacros(str::Trim(t.substr(eq + 1, semi - eq - 1)), local);
-                }
+                    if (var.ends_with("MipmapEnabled")) {
+                        static constexpr const char* aliases[] = {"gcolor", "gdepth", "gnormal", "composite",
+                                                                  "gaux1",  "gaux2",  "gaux3",   "gaux4"};
+                        const std::string prefix =
+                            var.substr(0, var.size() - std::string_view("MipmapEnabled").size());
+                        for (size_t i = 0; i < src->colorMips.size(); ++i) {
+                            if (prefix != "colortex" + std::to_string(i) &&
+                                (i >= std::size(aliases) || prefix != aliases[i]))
+                                continue;
+                            if (value == "true" || value == "1") {
+                                src->colorMips[i] = true;
+                                directives.constants["colortex" + std::to_string(i) + "MipmapEnabled"] =
+                                    "true";
+                            }
+                            break;
+                        }
+                        // False in a different pass must not cancel the allocation.
+                        return;
+                    }
+                    directives.constants[var] = value;
+                });
             }
         }
         return directives;

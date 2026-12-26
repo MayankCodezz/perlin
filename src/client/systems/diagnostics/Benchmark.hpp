@@ -1,7 +1,11 @@
 #pragma once
+#include "client/systems/diagnostics/SceneTest.hpp"
+
+#include <cstddef>
 #include <cstdint>
-#include <string>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace perlin::bench {
@@ -17,6 +21,8 @@ namespace perlin::bench {
         // around the camera so entity rendering shows in the numbers
         std::string commands;
         std::string output;
+        Scene scene = Scene::None;
+        int requestedDistance = 0, sceneActors = 0;
     };
 
     struct Stats {
@@ -42,12 +48,17 @@ namespace perlin::bench {
         double x = 0, y = 0, z = 0;
         float yaw = 0, pitch = 0;
     };
-    Pose PathAt(double t);
+    Pose PathAt(double elapsedSeconds);
+    Pose ScenePose(Scene id, double elapsedSeconds);
 
     struct Telemetry {
+        size_t frameWorkers = 0, gpuSamples = 0;
+        double beginAcquireMs = 0, selectionMs = 0, entityMs = 0, submitMs = 0, presentMs = 0, pacingMs = 0,
+               gpuMs = 0;
         size_t samples = 0, unfocusedFrames = 0, resolutionChanges = 0, shaderNotReadyFrames = 0;
         int firstWidth = 0, firstHeight = 0, minEffectiveDistance = 0, minGrantedDistance = 0;
         float minScale = 1.0f, maxScale = 1.0f;
+        size_t scenePeakDrawn = 0, scenePeakConsidered = 0, sceneDrawn = 0, sceneEmptyFrames = 0;
         size_t meshedAtStart = 0, meshedAtEnd = 0, peakPending = 0;
         size_t gpuCullFrames = 0, occlusionFrames = 0, reusedCullFrames = 0, asyncCullFrames = 0,
                safeModeFrames = 0;
@@ -77,7 +88,7 @@ namespace perlin::bench {
 
     class Run {
     public:
-        explicit Run(Settings s) : settings(std::move(s)) {}
+        explicit Run(Settings config) : settings(std::move(config)) {}
         const Settings& Config() const {
             return settings;
         }

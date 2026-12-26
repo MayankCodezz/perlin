@@ -1,6 +1,9 @@
 #pragma once
+#include "client/systems/config/ParticleDensity.hpp"
+#include "client/systems/particle/BlockExplosion.hpp"
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <random>
@@ -10,7 +13,12 @@
 
 #include <glm/glm.hpp>
 
-#include "client/systems/attachable/Molang.hpp"
+#include "client/systems/actor/Molang.hpp"
+#include "util/JsonValue.hpp"
+
+namespace perlin {
+    struct Frustum;
+}
 
 namespace perlin::particle {
     struct CustomQuad {
@@ -29,6 +37,7 @@ namespace perlin::particle {
         glm::vec3 right{1.0f, 0.0f, 0.0f};
         glm::vec3 up{0.0f, 1.0f, 0.0f};
         glm::vec3 forward{0.0f, 0.0f, 1.0f};
+        const Frustum* frustum = nullptr;
     };
 
     struct DataWorld {
@@ -40,12 +49,23 @@ namespace perlin::particle {
     class DataParticles {
     public:
         void Configure(const std::vector<std::string>& packDirs);
+        void PollConfiguration();
+        // Loads synchronously; for tools and tests that need the definitions now.
+        void ConfigureNow(const std::vector<std::string>& packDirs);
         bool Has(const std::string& identifier) const;
 
         bool Spawn(const std::string& identifier, const glm::dvec3& at,
                    const std::string& molangVariables = {}, const std::string& preScript = {});
+        bool SpawnBedrockEvent(int event, const glm::dvec3& at, int data);
+        // False when no loaded pack defines the explosion smoke.
+        bool SpawnBlockExplosion(const BlockExplosion& explosion);
         void Update(float dt, const DataWorld& world);
-        void Collect(const CameraView& camera, const DataWorld& world, std::vector<CustomQuad>& out) const;
+        void SetDensity(int percent) {
+            density.percent = percent;
+        }
+        enum class Output { Append, Replace };
+        void Collect(const CameraView& camera, const DataWorld& world, std::vector<CustomQuad>& out,
+                     Output mode = Output::Append) const;
         size_t Count() const;
         void Clear();
 
@@ -55,13 +75,22 @@ namespace perlin::particle {
 
         struct Curve {
             std::string name;
+            molang::Symbol symbol = molang::NoSymbol;
             std::string type;
             ExprPtr input, range;
             std::vector<ExprPtr> nodes;
         };
 
+        struct GradientStop {
+            float at = 0;
+            glm::vec4 color{1.0f};
+            // Set for channels written as expressions; `color` holds the constant ones.
+            ExprPtr channel[4];
+        };
+
         struct Gradient {
-            std::vector<std::pair<float, glm::vec4>> stops;
+            std::vector<GradientStop> stops;
+            bool dynamic = false;
         };
 
         struct Def {
@@ -85,6 +114,7 @@ namespace perlin::particle {
             ExprPtr speed[3];
             ExprPtr particleLife;
             ExprPtr particleExpire;
+            ExprPtr particleUpdate, particleRender;
             ExprPtr accel[3];
             ExprPtr drag;
             ExprPtr rotAccel, rotDrag;
@@ -98,8 +128,8 @@ namespace perlin::particle {
             bool expireOnContact = false;
 
             ExprPtr size[2];
-            std::string facing = "rotate_xyz";
-            int dirFacing = 0;
+            enum class Facing { Camera, Upright, XY, XZ, YZ, Direction };
+            Facing facing = Facing::Camera;
             float minSpeed = 0.01f;
             float texW = 16, texH = 16;
             ExprPtr uv[2], uvSize[2];
@@ -116,7 +146,9 @@ namespace perlin::particle {
             bool hasGradient = false;
             bool lit = true;
             bool valid = false;
-            bool constantMotion = false, constantAppearance = false;
+            float fixedRadius = -1.0f;
+            bool constantEmitter = false, constantMotion = false, constantAppearance = false,
+                 constantSpawn = false;
         };
 
         struct Emitter {
@@ -127,8 +159,10 @@ namespace perlin::particle {
             double spawnDebt = 0;
             bool done = false;
             bool fired = false;
+            bool eventBurst = false;
+            bool singleCycle = false;
             float random[4] = {0, 0, 0, 0};
-            std::unordered_map<std::string, molang::Value> variables;
+            molang::VariableTable variables;
             int alive = 0;
         };
 
@@ -148,10 +182,43 @@ namespace perlin::particle {
             uint64_t id = 0;
         };
 
-        void LoadFile(const std::string& path);
-        void LoadDirectory(const std::string& dir);
+        using DefMap = std::unordered_map<std::string, Def>;
+        static void LoadFile(const std::string& path, DefMap& out);
+        static void LoadTint(const json::Value& color, Def& d);
+        static void LoadDirectory(const std::string& dir, DefMap& out);
+        static std::string PackKey(const std::vector<std::string>& dirs);
+        // Scanning pack folders and parsing every particle file (seconds for a
+        // large server pack) runs on a background thread; Configure swaps the
+        // result in on the render thread once it is ready.
+        struct Loaded {
+            std::string key;
+            bool changed = false;
+            DefMap defs;
+        };
+        std::future<Loaded> pending;
+        std::vector<std::string> loadingDirs, requestedDirs;
+        struct Group {
+            std::vector<uint32_t> indices;
+            std::vector<std::vector<double>> results;
+            std::vector<uint8_t> scalarLanes;
+            bool batched = false;
+        };
+        struct Groups;
         void Prepare(molang::Scope& scope, const Emitter& e, const Particle* p) const;
-        void SpawnOne(Live& live);
+        // Evaluates expressions for particles of one definition as
+        // structure-of-arrays batches. Returns false when the definition must
+        // use per-particle scopes (variable writes or random numbers); lanes
+        // whose inputs are not plain numbers are flagged in `scalarLanes`.
+        bool EvaluateGroup(const Def& d, std::span<const uint32_t> indices,
+                           std::span<const ExprPtr* const> exprs, std::vector<std::vector<double>>& results,
+                           std::vector<uint8_t>& scalarLanes) const;
+        Density density;
+        bool SpawnEmitter(const std::string& identifier, const glm::dvec3& at,
+                          molang::VariableTable variables, const std::string& preScript = {});
+        void EvictOldestEmitters();
+        glm::vec4 GradientColor(const Def& d, float t, molang::Scope& scope) const;
+        void SpawnOne(Live& live, int limit = 4096);
+        void SpawnSample(Live& live);
         double Rand() const;
 
         mutable std::mt19937 rng{0x5eed};
@@ -161,5 +228,6 @@ namespace perlin::particle {
         std::vector<Particle> particles;
         uint64_t nextEmitter = 1;
         std::vector<size_t> ownerRemap;
+        molang::Scope spawnScope;
     };
 }

@@ -17,7 +17,7 @@ namespace fs = std::filesystem;
 
 namespace perlin::clientassets {
     namespace {
-        constexpr const char* kMarker = ".ready13";
+        constexpr const char* kMarker = ".ready16";
         const std::string kBase = "assets/minecraft/textures/";
 
         struct Image {
@@ -138,6 +138,8 @@ namespace perlin::clientassets {
     bool Ready(const std::string& dataDir) {
         std::error_code ec;
         const fs::path dir = Directory(dataDir);
+        // The spear textures are optional: a Java client jar from before spears has none, and
+        // requiring them would rebuild the assets on every launch. The marker forces one rebuild.
         return fs::exists(dir / kMarker, ec) && fs::is_regular_file(dir / "weather_rain.png", ec) &&
                fs::is_regular_file(dir / "weather_snow.png", ec);
     }
@@ -149,6 +151,18 @@ namespace perlin::clientassets {
         const fs::path dir = Directory(dataDir);
         std::error_code ec;
         fs::create_directories(dir, ec);
+        // Optional for older client jars. Never copy player textures into embedded resources.
+        const auto skinDir = dir / "default-skins";
+        fs::create_directories(skinDir, ec);
+        for (const auto& skin : defaultSkins) {
+            for (bool slim : {skin.slim, !skin.slim}) {
+                auto image = jar.Load(kBase + "entity/player/" + (slim ? "slim/" : "wide/") + skin.file);
+                if (image.w == 64 && image.h == 64 && Save(skinDir, skin.file, image))
+                    break;
+            }
+        }
+        const fs::path itemTextures = dir / "java" / "textures" / "item";
+        fs::create_directories(itemTextures, ec);
         int saved = 0, missing = 0;
         const auto emit = [&](const std::string& name, const Image& im) {
             if (Save(dir, name, im)) {
@@ -162,6 +176,19 @@ namespace perlin::clientassets {
         const auto gui = [&](const std::string& rel) {
             return jar.Load(kBase + "gui/" + rel);
         };
+        for (const char* spear : {"wooden", "stone", "copper", "iron", "golden", "diamond", "netherite"}) {
+            const std::string texture =
+                "assets/minecraft/textures/item/" + std::string(spear) + "_spear_in_hand.png";
+            std::string bytes;
+            if (!jar.Raw(texture, bytes))
+                continue; // jars from before spears
+            std::ofstream out(itemTextures / (std::string(spear) + "_spear_in_hand.png"), std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (out.good())
+                saved++;
+            else
+                missing++;
+        }
         // Extract the complete Java precipitation tiles, with original RGBA and
         // dimensions. Bedrock's short weather atlas regions are not these tiles.
         const bool rainSaved = emit("weather_rain.png", jar.Load(kBase + "environment/rain.png"));
@@ -340,6 +367,15 @@ namespace perlin::clientassets {
             Paste(hud, gui("sprites/hud/effect_background_ambient.png"), 24, 0);
             emit("ui_hud_effect.png", hud);
         }
+        // Attack indicator (icons.png 36,94 / 52,94 / 68,94 in 1.9-1.20.1; the same
+        // pixels became separate sprites later). Without these the cooldown was drawn
+        // from a placeholder mask instead of the real texture.
+        emit("crosshair.png", gui("sprites/hud/crosshair.png"));
+        emit("attack_track.png", gui("sprites/hud/crosshair_attack_indicator_background.png"));
+        emit("attack_fill.png", gui("sprites/hud/crosshair_attack_indicator_progress.png"));
+        emit("attack_ready.png", gui("sprites/hud/crosshair_attack_indicator_full.png"));
+        emit("attack_hotbar_track.png", gui("sprites/hud/hotbar_attack_indicator_background.png"));
+        emit("attack_hotbar_fill.png", gui("sprites/hud/hotbar_attack_indicator_progress.png"));
         const std::string effects = kBase + "mob_effect/";
         for (const auto& [name, index] : jar.index) {
             (void)index;

@@ -22,7 +22,6 @@ namespace perlin::ui {
         std::string StoreName() const;
     };
     // A data store property is versioned separately from each scalar path.
-    // The caller serializes network and render-thread accesses.
     class DduiState {
     public:
         struct Version {
@@ -43,8 +42,9 @@ namespace perlin::ui {
         static constexpr std::string_view kVariableProperty = "modalForm";
         bool SetVariable(std::string_view variable, uint32_t count, json::Value value);
         bool RemoveVariable(std::string_view variable);
-        // The update count to send with a write to this leaf, if it exists.
-        std::optional<uint32_t> NextVariable(std::string_view store, std::string_view path) const;
+        // The update count to send with a type-compatible scalar write to this leaf.
+        std::optional<uint32_t> NextVariable(std::string_view store, std::string_view path,
+                                             const json::Value& value) const;
         static std::string VariableName(std::string_view store, std::string_view path);
         uint64_t Revision() const {
             return revision;

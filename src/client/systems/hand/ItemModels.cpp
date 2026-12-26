@@ -1,12 +1,8 @@
-#include "client/systems/hand/ItemNames.hpp"
 #include "client/systems/attachable/BedrockHandAnimation.hpp"
-#include "client/systems/hand/JumpTilt.hpp"
-#include "client/systems/model/ProjectileMotion.hpp"
-#include "client/systems/attachable/AnimationStyle.hpp"
-#include "client/systems/sprites/ItemData.hpp"
 #include "client/systems/hand/HandRenderer.hpp"
-#include "client/systems/model/ClassicVisuals.hpp"
-#include "util/Env.hpp"
+#include "client/systems/resources/PlayerHeadTextures.hpp"
+#include "client/systems/resources/ItemVisualDefinition.hpp"
+#include "client/systems/hand/SpearAnimation.hpp"
 
 #include "client/systems/sprites/ItemDisplay.hpp"
 #include "client/systems/sprites/SpecialItemModels.hpp"
@@ -19,23 +15,58 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "util/Resources.hpp"
+#include "util/FileIo.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 
 namespace perlin {
-    using hand::ShortName;
-    namespace hand {
-        std::string ShortName(const std::string& name) {
-            return name.starts_with("minecraft:") ? name.substr(10) : name;
+    using namespace hand;
+    namespace {
+        struct Box {
+            glm::vec3 lo, hi;
+        };
+
+        // The shape of a block without a model of its own, empty for a cube.
+        std::vector<Box> BlockBoxes(std::string_view name) {
+            constexpr float px = 1.0f / 16;
+            static const std::vector<std::pair<std::string_view, std::vector<Box>>> shapes{
+                {"_stairs", {{{0, 0, 0}, {1, 0.5f, 1}}, {{0, 0.5f, 0.5f}, {1, 1, 1}}}},
+                {"double", {}},
+                {"_slab", {{{0, 0, 0}, {1, 0.5f, 1}}}},
+                {"fence_gate",
+                 {{{0, 5 * px, 7 * px}, {2 * px, 1, 9 * px}},
+                  {{14 * px, 5 * px, 7 * px}, {1, 1, 9 * px}},
+                  {{6 * px, 6 * px, 7 * px}, {10 * px, 15 * px, 9 * px}}}},
+                {"_wall", {{{6 * px, 0, 6 * px}, {10 * px, 14 * px, 10 * px}}}},
+                {"_fence", {{{6 * px, 0, 6 * px}, {10 * px, 1, 10 * px}}}},
+                {"trapdoor", {{{0, 0, 0}, {1, 3 * px, 1}}}},
+                {"carpet", {{{0, 0, 0}, {1, px, 1}}}},
+                {"pressure_plate", {{{0, 0, 0}, {1, px, 1}}}},
+                {"daylight_detector", {{{0, 0, 0}, {1, 6 * px, 1}}}},
+            };
+            for (const auto& [part, boxes] : shapes)
+                if (name.contains(part))
+                    return boxes;
+            return {};
         }
 
-    }
-    namespace {
+        // The texture of an item that Bedrock draws with its own geometry.
+        std::string BedrockTexture(const std::string& name) {
+            static const std::unordered_map<std::string_view, std::string_view> renamed{
+                {"wooden_spear", "wood_spear"}, {"golden_spear", "gold_spear"}};
+            std::string_view id = name;
+            if (id.starts_with("minecraft:"))
+                id.remove_prefix(10);
+            const auto it = renamed.find(id);
+            return std::string(it != renamed.end() ? it->second : id);
+        }
+
         bool SameItem(const ui::HudItem& a, const ui::HudItem& b) {
             if (a.Empty() || b.Empty())
                 return a.Empty() && b.Empty();
-            return a.name == b.name && (a.maxDamage > 0 || a.aux == b.aux);
+            return a.name == b.name && (a.maxDamage > 0 || a.aux == b.aux) && a.mapId == b.mapId;
         }
 
     }
@@ -76,10 +107,12 @@ namespace perlin {
                 renderer->UiDestroyTexture(glintTexture);
             if (scopeTexture)
                 renderer->UiDestroyTexture(scopeTexture);
+            if (bedrockScopeTexture)
+                renderer->UiDestroyTexture(bedrockScopeTexture);
         }
         if (skinFallback)
             skinTexture = 0;
-        glintTexture = scopeTexture = 0;
+        glintTexture = scopeTexture = bedrockScopeTexture = 0;
         sleeve3dSerial = ~0ull;
         sleeve3dValid = false;
         itemGeneration = uiAssets.Generation();
@@ -97,8 +130,15 @@ namespace perlin {
                 renderer->UiDestroyTexture(glintTexture);
             if (scopeTexture)
                 renderer->UiDestroyTexture(scopeTexture);
+            if (bedrockScopeTexture)
+                renderer->UiDestroyTexture(bedrockScopeTexture);
+            if (fireTexture)
+                renderer->UiDestroyTexture(fireTexture);
+            if (fireMesh)
+                renderer->UiDestroyMesh(fireMesh);
         }
-        scopeTexture = 0;
+        fireTexture = fireMesh = 0;
+        scopeTexture = bedrockScopeTexture = 0;
         skinTexture = 0;
         glintTexture = 0;
         renderer = nullptr;
@@ -122,78 +162,31 @@ namespace perlin {
 
     void HandRenderer::Swing(const HandSettings&) {
         armSwing.Start();
+        bedrockSwing.Start();
     }
 
-    void HandRenderer::Attack(const HandSettings& s, bool resetsCooldown) {
-        Swing(s);
-        if (resetsCooldown)
-            attackStrengthTicker = 0;
+    void HandRenderer::SpearJab(std::string_view itemName) {
+        spearJabDuration = spear::Timing(itemName).swingTicks;
+        spearJabSwing.Start();
     }
 
     float HandRenderer::SwingProgress(float partial) const {
-        return forcedSwing >= 0.0f ? forcedSwing : armSwing.Progress(partial);
+        return armSwing.Progress(partial);
     }
 
     float HandRenderer::SwingDuration() const {
         return static_cast<float>(armSwing.duration) / 20.0f;
     }
 
-    bool HandRenderer::ModernItem(const std::string& full) {
-        const std::string n = ShortName(full);
-        return n == "shield" || n == "trident" || n == "crossbow" || n == "spyglass" || n == "goat_horn" ||
-               n == "brush";
+    HandRenderer::SwingState HandRenderer::BedrockSwing(float partial) const {
+        return {bedrockSwing.Progress(partial), static_cast<float>(bedrockSwingTicks) / 20.0f,
+                bedrockSwing.offhand};
     }
 
     void HandRenderer::Tick(const TickIn& in, const HandSettings& s) {
-        const int swingTicks = s.swingSpeed == 1.0f
-                                   ? in.swingTicks
-                                   : static_cast<int>(std::lround(static_cast<float>(in.swingTicks) /
-                                                                  std::max(0.1f, s.swingSpeed)));
-        armSwing.Tick(swingTicks);
-        offSwing.Tick(swingTicks);
-        showSwing = s.swing;
-        attackStrengthTicker++;
-
-        if (!in.eating)
-            eatLatched = false;
-        if (in.eating && !eatLatched) {
-            if (++eatTicks > 32) {
-                eatTicks = 0;
-                eatLatched = true;
-            }
-        } else {
-            eatTicks = 0;
-        }
-        {
-            const auto is = [](const ui::HudItem& i, const char* n) {
-                return i.name == n;
-            };
-            const ui::HudItem& user = in.useOff ? in.off : in.main;
-            const bool sameUse = useOffhandAnim == in.useOff && usedItemName == user.name &&
-                                 usedItemSlot == (in.useOff ? 45 : in.slot);
-            useOffhandAnim = in.useOff;
-            modernJavaHands = in.java1122;
-            usedItemName = user.name;
-            usedItemSlot = in.useOff ? 45 : in.slot;
-            const bool drawable =
-                is(user, "minecraft:bow") || is(user, "minecraft:crossbow") || is(user, "minecraft:trident");
-            const bool shield = is(in.main, "minecraft:shield") || is(in.off, "minecraft:shield");
-            useHeld = in.useHeld && drawable;
-            swordBlocking = in.useHeld && !in.useOff && in.javaEdition && !in.java1122 &&
-                            in.main.name.ends_with("_sword");
-            usedTicks = useHeld ? (sameUse ? usedTicks + 1 : 1) : 0;
-            blocking = OffhandExperiment()
-                           ? shield && (in.sneaking || (in.useHeld && is(user, "minecraft:shield")))
-                           : shield && (in.sneaking ||
-                                        (in.useHeld && (is(in.main, "minecraft:shield") || !drawable)));
-            if (in.java1122)
-                blocking = in.useHeld && is(user, "minecraft:shield");
-            scoping = in.useHeld && is(user, "minecraft:spyglass");
-            oScopeScale = scopeScale;
-            scopeScale = scoping ? scopeScale + (1.125f - scopeScale) * 0.5f : 0.5f;
-            if (!scoping)
-                oScopeScale = 0.5f;
-        }
+        rules = in.rules;
+        TickSwings(in, s);
+        TickUse(in);
 
         const float yaw = Unwrap(in.yaw);
         if (firstTick) {
@@ -205,28 +198,75 @@ namespace perlin {
         xBob += (in.pitch - xBob) * 0.5f;
         yBob += (yaw - yBob) * 0.5f;
 
-        oMainHandHeight = mainHandHeight;
-        oOffHandHeight = offHandHeight;
-        if (firstTick) {
-            mainShown = in.main;
-            offShown = in.off;
+        TickHeldItems(in, s);
+    }
+
+    void HandRenderer::TickSwings(const TickIn& in, const HandSettings& s) {
+        const auto scaleTicks = [&s](int ticks) {
+            return s.swingSpeed == 1.0f ? ticks
+                                        : static_cast<int>(std::lround(static_cast<float>(ticks) /
+                                                                       std::max(0.1f, s.swingSpeed)));
+        };
+        const int swingTicks = scaleTicks(SwingTicks(6, in.hasteAmplifier, in.fatigueAmplifier));
+        armSwing.Tick(swingTicks);
+        spearJabSwing.Tick(spearJabDuration);
+        offSwing.Tick(swingTicks);
+        const ui::HudItem& swung = bedrockSwing.offhand ? in.off : in.main;
+        bedrockSwingTicks = scaleTicks(ModifiedSwingTicks(rules->swingTicks(itemLook(swung.name, swung.aux)),
+                                                          in.hasteAmplifier, in.fatigueAmplifier));
+        bedrockSwing.Tick(bedrockSwingTicks);
+        showSwing = s.swing;
+    }
+
+    void HandRenderer::TickUse(const TickIn& in) {
+        const ui::HudItem& user = in.useOff ? in.off : in.main;
+        const ItemLook look = itemLook(user.name, user.aux);
+
+        // A held button starts the next item by itself: its clock restarts lower than the last one.
+        const int consumed = look.kind == ItemKind::Food ? in.useTicks : -1;
+        eatTicks = consumed < 0 ? 0 : consumed < consumeTicks ? 1 : eatTicks + 1;
+        consumeTicks = consumed;
+
+        const bool sameHand = useOffhandAnim == in.useOff;
+        const bool sameUse = sameHand && usedItemName == user.name && (in.useOff || usedItemSlot == in.slot);
+        const int drawnTicks = use.drawing && sameUse ? usedTicks : 0;
+        const ItemUse now = rules->use(in, look, drawnTicks);
+        const bool offShield = itemLook(in.off.name, in.off.aux).kind == ItemKind::Shield;
+        const bool sameShield = use.shieldRaised && (sameHand || !rules->twoHands) &&
+                                offShield == (offHand.look.kind == ItemKind::Shield);
+        usedTicks = now.drawing ? drawnTicks + 1 : 0;
+        if (usedTicks <= 1)
+            usedDuringSwing = usedTicks == 1 && bedrockSwing.swinging;
+        shieldBlockTicks = now.shieldRaised && sameShield ? std::min(shieldBlockTicks + 1, 2) : 0;
+        oScopeScale = now.scoping ? scopeScale : 0.5f;
+        scopeScale = now.scoping ? scopeScale + (1.125f - scopeScale) * 0.5f : 0.5f;
+        use = now;
+        useOffhandAnim = in.useOff;
+        usedItemName = user.name;
+        usedItemSlot = in.slot;
+    }
+
+    void HandRenderer::TickHeldItems(const TickIn& in, const HandSettings& s) {
+        equippedOffhand = in.off.name;
+        mainHand.oHeight = mainHand.height;
+        offHand.oHeight = offHand.height;
+        if (firstTick || !s.equipAnimation) {
+            mainHand.item = in.main;
+            offHand.item = in.off;
             mainSlot = in.slot;
-            mainHandHeight = oMainHandHeight = 1.0f;
-            offHandHeight = oOffHandHeight = 1.0f;
-            firstTick = false;
+            mainHand.height = offHand.height = 1.0f;
         }
-        if (!s.equipAnimation) {
-            mainShown = in.main;
-            offShown = in.off;
-            mainSlot = in.slot;
-            mainHandHeight = 1.0f;
-            offHandHeight = 1.0f;
-        } else {
-            hand::TickEquip(mainShown, mainSlot, mainHandHeight, in.main, in.slot,
-                            SameItem(mainShown, in.main));
+        if (firstTick)
+            mainHand.oHeight = offHand.oHeight = 1.0f;
+        firstTick = false;
+        if (s.equipAnimation) {
+            TickEquip(mainHand.item, mainSlot, mainHand.height, in.main, in.slot,
+                      SameItem(mainHand.item, in.main), std::clamp(in.attackStrength, 0.0f, 1.0f));
             int offSlot = 0;
-            hand::TickEquip(offShown, offSlot, offHandHeight, in.off, 0, SameItem(offShown, in.off));
+            TickEquip(offHand.item, offSlot, offHand.height, in.off, 0, SameItem(offHand.item, in.off));
         }
+        for (Hand* held : {&mainHand, &offHand})
+            held->look = itemLook(held->item.name, held->item.aux, uiAssets.HandEquipped(held->item.name));
     }
 
     namespace {
@@ -285,35 +325,36 @@ namespace perlin {
     }
 
     void HandRenderer::BuildArms(bool slim) {
-        if (armsBuilt && (slim ? !armSlim[0].base.empty() : !armClassic[0].base.empty()))
+        if (armsBuilt && (slim ? !armSlim[0].base.quads.empty() : !armClassic[0].base.quads.empty()))
             return;
         armsBuilt = true;
         for (int side = 0; side < 2; side++) {
             const bool right = side == 0;
             ArmModel& m = slim ? armSlim[side] : armClassic[side];
-            m.base.clear();
-            m.sleeve.clear();
+            m = {};
             const float w = slim ? 3.0f : 4.0f;
             const float minX = right ? (slim ? -2.0f : -3.0f) : -1.0f;
             const glm::vec3 mn(minX, -2.0f, -2.0f), mx(minX + w, 10.0f, 2.0f);
             const float u0 = right ? 40.0f : 32.0f, v0 = right ? 16.0f : 48.0f;
             const float su = right ? 40.0f : 48.0f, sv = right ? 32.0f : 48.0f;
-            AddBox(m.base, mn, mx, u0, v0, w, 12.0f, 4.0f, 64.0f, 64.0f);
+            AddBox(m.base.quads, mn, mx, u0, v0, w, 12.0f, 4.0f, 64.0f, 64.0f);
             const float g = 0.25f;
-            AddBox(m.sleeve, mn - glm::vec3(g), mx + glm::vec3(g), su, sv, w, 12.0f, 4.0f, 64.0f, 64.0f);
+            AddBox(m.sleeve.quads, mn - glm::vec3(g), mx + glm::vec3(g), su, sv, w, 12.0f, 4.0f, 64.0f,
+                   64.0f);
         }
     }
 
     void HandRenderer::EnsureSkin(const FrameIn& in) {
-        if (!renderer || (skinTexture && skinSerialUploaded == in.skinSerial && uploadedSlim == in.slimArm))
+        const LoadedSkin* skin = in.skin;
+        const uint64_t serial =
+            skin ? std::hash<std::string>{}(skin->skinId) * 2 + (skin->slimArms ? 1 : 0) : 0;
+        if (!renderer || (skinTexture && skinSerialUploaded == serial))
             return;
         if (skinTexture)
             renderer->UiDestroyTexture(skinTexture);
         skinTexture = 0;
-        skinSerialUploaded = in.skinSerial;
-        uploadedSlim = in.slimArm;
+        skinSerialUploaded = serial;
 
-        const LoadedSkin* skin = in.skin;
         bool usable = skin && skin->hasSkin() && skin->skinWidth >= 64 && skin->skinHeight >= 64 &&
                       skin->skinWidth <= 128 && skin->skinHeight <= 128 &&
                       skin->skinRgba.size() == static_cast<size_t>(skin->skinWidth) * skin->skinHeight * 4;
@@ -333,7 +374,7 @@ namespace perlin {
         }
         {
             Texture tex;
-            if (uiAssets.Image(in.slimArm ? "textures/entity/alex.png" : "textures/entity/steve.png", tex) &&
+            if (uiAssets.Image(in.Slim() ? "textures/entity/alex.png" : "textures/entity/steve.png", tex) &&
                 tex.width >= 64 && tex.height >= 64) {
                 skinTexture = renderer->UiCreateTexture(tex.width, tex.height, tex.pixels.data(), false);
                 skinFallback = true;
@@ -369,7 +410,9 @@ namespace perlin {
         Model model;
         for (ui::special::Part& part : parts) {
             Texture tex;
-            if (!assets.ModelTexture(part.texture, tex) || tex.pixels.empty())
+            const bool customHead = item.name == "minecraft:player_head" && !item.headTexture.empty() &&
+                                    playerheads::Get(item.headTexture, tex);
+            if ((!customHead && !assets.ModelTexture(part.texture, tex)) || tex.pixels.empty())
                 continue;
             Model piece;
             piece.texture = renderer->UiCreateTexture(tex.width, tex.height, tex.pixels.data(), false);
@@ -397,39 +440,191 @@ namespace perlin {
 
     void HandRenderer::DrawItemModel(const Model& model, const glm::mat4& m, const glm::vec3& light,
                                      bool glint, float whiteFlash) {
-        DrawModel(model.quads, model.texture, m, light * model.tint, 0.1f, glint, 0.0f, &model, whiteFlash);
+        DrawModel(model.quads, model.texture, m, light * model.tint, 0.1f, glint, &model, whiteFlash);
         for (const Model& part : model.parts)
-            DrawModel(part.quads, part.texture, m, light * part.tint, 0.1f, glint, 0.0f, &part, whiteFlash);
+            DrawModel(part.quads, part.texture, m, light * part.tint, 0.1f, glint, &part, whiteFlash);
     }
 
-    const HandRenderer::Model& HandRenderer::ItemModel(const ui::HudItem& item,
-                                                       itemdisplay::Context context) {
-        auto& assets = ui::UiAssets::Instance();
-        if (assets.Generation() != itemGeneration) {
+    const HandRenderer::Model& HandRenderer::BedrockHeldModel(const ui::HudItem& item) {
+        if (uiAssets.Generation() != itemGeneration)
+            UnloadLevelResources();
+        modelKey.assign(item.name).append("|bedrock-held");
+        auto [it, inserted] = items.try_emplace(modelKey);
+        auto& model = it->second;
+        if (!inserted || uiAssets.VanillaRoot().empty())
+            return model;
+
+        const bool spear = itemLook(item.name, item.aux).kind == ItemKind::Spear;
+        const std::string textureName = BedrockTexture(item.name);
+        const std::string meshName = spear ? "spear" : textureName;
+        Texture texture;
+        const std::string texturePath = "textures/entity/" + (spear ? "spear/" + textureName : textureName);
+        if (!uiAssets.Image(texturePath + ".png", texture))
+            return model;
+
+        attachable::GeometryLibrary geometry;
+        geometry.Load(file::Read(std::filesystem::path(uiAssets.VanillaRoot()) / "models/entity" /
+                                 (meshName + ".geo.json")));
+        const auto* held = geometry.Find("geometry." + meshName);
+        if (!held || held->bones.empty())
+            return model;
+
+        // Anchor cuboid models at their binding pivot. Spear texture meshes use their declared width.
+        const glm::mat4 bind = spear ? glm::scale(glm::mat4(1), glm::vec3(held->textureWidth / 16.0f))
+                                     : glm::translate(glm::mat4(1), -held->bones.front().pivot);
+        // The lens occupies the west face of the spyglass in the Bedrock box layout.
+        const bool mirrorTextures = meshName == "spyglass";
+        attachable::BuiltMesh mesh;
+        attachable::BuildMesh(
+            *held, {},
+            [&](const std::string& name) -> const Texture* {
+                return name == "default" ? &texture : nullptr;
+            },
+            mesh, {}, &bind, mirrorTextures, nullptr, attachable::BoxLayout::Bedrock);
+        if (spear && mesh.extras.empty())
+            return model;
+        auto& quads = spear ? mesh.extras.front().quads : mesh.body;
+        if (quads.empty())
+            return model;
+        model.texture =
+            renderer->UiCreateTexture(texture.width, texture.height, texture.pixels.data(), false);
+        if (model.texture) {
+            model.quads = std::move(quads);
+            model.valid = true;
+        }
+        return model;
+    }
+
+    bool HandRenderer::DrawBedrockHeld(const ui::HudItem& item, const glm::mat4& transform,
+                                       const glm::vec3& light, bool thirdPerson) {
+        if (!renderer)
+            return false;
+        const ItemKind kind = itemLook(item.name, item.aux).kind;
+        const bool sprite = kind == ItemKind::Brush || kind == ItemKind::GoatHorn;
+        const auto& model = sprite ? ItemModel(item) : BedrockHeldModel(item);
+        if (!model.valid)
+            return false;
+        currentItem = item.name;
+        const bool previousWorldPass = worldPass;
+        worldPass = thirdPerson;
+        DrawItemModel(model, transform, light, item.enchanted);
+        worldPass = previousWorldPass;
+        return true;
+    }
+
+    bool HandRenderer::DrawBedrockRanged(const ui::HudItem& item, const glm::mat4& transform,
+                                         const glm::vec3& light, float usedTicks, bool thirdPerson) {
+        if (!renderer)
+            return false;
+        if (uiAssets.Generation() != itemGeneration)
+            UnloadLevelResources();
+        const bool bow = itemLook(item.name, item.aux).kind == ItemKind::Bow;
+        const int frame = bow ? entity::bedrock::BowFrame(usedTicks)
+                              : std::max(0, entity::bedrock::CrossbowFrame(item.crossbow, usedTicks));
+        modelKey.assign(item.name).append("|attachment-").append(std::to_string(frame));
+        auto [it, inserted] = items.try_emplace(modelKey);
+        auto& model = it->second;
+        if (inserted) {
+            static constexpr const char* bowTextures[] = {
+                "textures/items/bow_standby.png",
+                "textures/items/bow_pulling_0.png",
+                "textures/items/bow_pulling_1.png",
+                "textures/items/bow_pulling_2.png",
+            };
+            static constexpr const char* crossbowTextures[] = {
+                "textures/items/crossbow_standby.png",   "textures/items/crossbow_pulling_0.png",
+                "textures/items/crossbow_pulling_1.png", "textures/items/crossbow_pulling_2.png",
+                "textures/items/crossbow_arrow.png",     "textures/items/crossbow_firework.png",
+            };
+            Texture texture;
+            if (uiAssets.Image(bow ? bowTextures[frame] : crossbowTextures[frame], texture)) {
+                attachable::TextureMesh sprite;
+                if (bow) {
+                    sprite.localPivot = {6, 0, 6};
+                    sprite.position = {frame < 2 ? 2.0f : 2.01f, 1, frame == 0 ? -2.0f : -1.0f};
+                    sprite.rotation = {0, -135, 90};
+                } else {
+                    sprite.position = {0, -5, -3};
+                    sprite.rotation = {90, 0, -49};
+                }
+                attachable::Geometry geometry;
+                geometry.bones.emplace_back().meshes.push_back(sprite);
+                attachable::BuiltMesh mesh;
+                attachable::BuildMesh(
+                    geometry, {},
+                    [&](const std::string&) {
+                        return &texture;
+                    },
+                    mesh);
+                if (!mesh.extras.empty() && !mesh.extras.front().quads.empty()) {
+                    model.texture = renderer->UiCreateTexture(texture.width, texture.height,
+                                                              texture.pixels.data(), false);
+                    model.quads = std::move(mesh.extras.front().quads);
+                    model.valid = model.texture != 0;
+                }
+            }
+        }
+        if (!model.valid)
+            return false;
+        currentItem = item.name;
+        const bool previousWorldPass = worldPass;
+        worldPass = thirdPerson;
+        DrawItemModel(model, transform, light, item.enchanted);
+        worldPass = previousWorldPass;
+        return true;
+    }
+
+    const HandRenderer::Model& HandRenderer::ItemModel(const ui::HudItem& item, itemdisplay::Context context,
+                                                       int crossbowFrame) {
+        if (uiAssets.Generation() != itemGeneration) {
             UnloadLevelResources();
         }
         // Java picks a different model per display context for some items (the trident and spyglass are
         // flat on the ground, the raised shield is shield_blocking), so the context is part of the key.
-        std::string key = item.Key();
-        // Java 1.8.9 draws a bed item as its flat sprite (items/bed.png), not a 3D bed.
-        const bool flatBed = javaItems && item.name.ends_with("bed");
+        std::string& key = modelKey;
+        key.clear();
+        item.AppendKey(key);
+        const bool custom = itemvisual::FromServer(item.name);
+        // A sprite cached while server geometry is loading must not hide the finished mesh.
+        if (custom && !uiAssets.BlocksReady(item.name))
+            key += "|loading-blocks";
+        if (bedrockRendering)
+            key += "|bedrock-rendering";
+        if (!item.headTexture.empty() && playerheads::Available(item.headTexture))
+            key += "|profile-ready";
+        const bool flatBed = rules->flatBeds && !bedrockRendering && item.name.ends_with("bed");
         if (flatBed)
             key += "|j";
         if (context != itemdisplay::Context::Hand) {
             key += '|';
             key += static_cast<char>('0' + static_cast<int>(context));
         }
+        if (crossbowFrame >= 0)
+            key += "|bedrock-crossbow-" + std::to_string(crossbowFrame);
         auto it = items.find(key);
-        if (it != items.end())
-            return it->second;
+        if (it != items.end()) {
+            if (!it->second.pendingBlockTexture)
+                return it->second;
+            // Block faces may arrive after the first held-item draw.
+            const auto* current = uiAssets.Item(item.Key());
+            if (!current || current->generic)
+                return it->second;
+            if (it->second.texture)
+                renderer->UiDestroyTexture(it->second.texture);
+            items.erase(it);
+        }
         const itemdisplay::Entry& display = itemdisplay::Lookup(item.name, item.aux, context);
         Model model;
+        const auto keep = [&]() -> const Model& {
+            model.display = &display;
+            return items.emplace(key, std::move(model)).first->second;
+        };
         if (context == itemdisplay::Context::Hand && item.name == "minecraft:spyglass" &&
             BuildSpyglassModel(model))
-            return items.emplace(key, std::move(model)).first->second;
+            return keep();
         if (!flatBed && display.found && display.kind == itemdisplay::Entry::Kind::Special &&
-            BuildSpecialModel(item, display, assets, model))
-            return items.emplace(key, std::move(model)).first->second;
+            BuildSpecialModel(item, display, uiAssets, model))
+            return keep();
         // Use the actual Java inventory mesh for block items. The legacy
         // synthetic cube/post/stair meshes below remain a fallback for packs
         // and states with no Java model, but should not override a real mesh.
@@ -440,23 +635,58 @@ namespace perlin {
         const bool flatKind =
             flatBed || flatBedrock || (display.found && display.kind == itemdisplay::Entry::Kind::Flat);
         Texture itemAtlas;
-        if (!flatKind && assets.ItemMesh(item.name, model.quads, itemAtlas)) {
+        if ((custom || !flatKind) && uiAssets.ItemMesh(item, bedrockRendering, model.quads, itemAtlas)) {
             model.texture =
                 renderer->UiCreateTexture(itemAtlas.width, itemAtlas.height, itemAtlas.pixels.data(), false);
             if (model.texture) {
                 model.valid = true;
                 model.block = true;
-                return items.emplace(key, std::move(model)).first->second;
+                return keep();
             }
             model.quads.clear();
         }
-        const ui::ItemSprite* sprite = assets.Item(item.Key());
         ui::ItemSprite baked;
-        if (!sprite || sprite->generic || sprite->fromBlock) {
+        const ui::ItemSprite* sprite = nullptr;
+        if (crossbowFrame > 0) {
+            Texture frame;
+            if (uiAssets.ItemTextureFrame("crossbow_pulling", static_cast<size_t>(crossbowFrame - 1),
+                                          frame)) {
+                baked.ok = true;
+                baked.w = frame.width;
+                baked.h = frame.height;
+                baked.rgba = std::move(frame.pixels);
+                sprite = &baked;
+            } else {
+                const std::string fallbackName =
+                    crossbowFrame == 5   ? "minecraft:crossbow_firework"
+                    : crossbowFrame == 4 ? "minecraft:crossbow_arrow"
+                                         : "minecraft:crossbow_pulling_" + std::to_string(crossbowFrame - 1);
+                const ui::ItemSprite* fallback = uiAssets.Item(fallbackName);
+                if (fallback && !fallback->generic)
+                    sprite = fallback;
+            }
+        }
+        if (!bedrockRendering && !sprite && display.found && display.kind == itemdisplay::Entry::Kind::Flat &&
+            !display.model.empty()) {
+            Texture displayTexture;
+            if (uiAssets.ModelTexture("textures/" + display.model, displayTexture) &&
+                displayTexture.width > 0 && displayTexture.height > 0 && !displayTexture.pixels.empty()) {
+                baked.ok = true;
+                baked.w = displayTexture.width;
+                baked.h = displayTexture.height;
+                baked.rgba = std::move(displayTexture.pixels);
+                sprite = &baked;
+            }
+        }
+        if (!sprite)
+            sprite = uiAssets.Item(item.Key());
+        model.pendingBlockTexture =
+            sprite && sprite->generic && itemvisual::RetryGenericIcon(item.name, uiAssets.BlocksReady());
+        if (!sprite || sprite->generic || (!bedrockRendering && sprite->fromBlock)) {
             // ItemIcon gives the flat Java-style sprite for flat-kind items (lantern, chain) even when the
             // Bedrock id only resolved to a block.
             Texture icon;
-            if (assets.ItemIcon(item.Key(), icon) && icon.width > 0 && !icon.pixels.empty() &&
+            if (uiAssets.ItemIcon(item.Key(), icon) && icon.width > 0 && !icon.pixels.empty() &&
                 (flatKind || !sprite || sprite->generic || !sprite->block)) {
                 baked.ok = true;
                 baked.w = icon.width;
@@ -497,37 +727,10 @@ namespace perlin {
                     clearRows++;
                 }
                 const float top = 1.0f - static_cast<float>(clearRows) / static_cast<float>(t);
-                struct Box {
-                    glm::vec3 lo, hi;
-                };
-                std::vector<Box> boxes;
-                const std::string& nm = item.name;
-                auto has = [&](const char* k) {
-                    return nm.contains(k);
-                };
-                if (has("_stairs"))
-                    boxes = {{{0, 0, 0}, {1, 0.5f, 1}}, {{0, 0.5f, 0.5f}, {1, 1, 1}}};
-                else if (has("_slab") && !has("double"))
-                    boxes = {{{0, 0, 0}, {1, 0.5f, 1}}};
-                else if (has("_fence_gate"))
-                    boxes = {{{0, 5.0f / 16, 7.0f / 16}, {2.0f / 16, 1, 9.0f / 16}},
-                             {{14.0f / 16, 5.0f / 16, 7.0f / 16}, {1, 1, 9.0f / 16}},
-                             {{6.0f / 16, 6.0f / 16, 7.0f / 16}, {10.0f / 16, 15.0f / 16, 9.0f / 16}}};
-                else if (has("_fence") || has("_wall"))
-                    boxes = {{{6.0f / 16, 0, 6.0f / 16},
-                              {10.0f / 16, has("_wall") ? 14.0f / 16 : 1.0f, 10.0f / 16}}};
-                else if (has("_trapdoor"))
-                    boxes = {{{0, 0, 0}, {1, 3.0f / 16, 1}}};
-                else if (has("carpet") || has("pressure_plate"))
-                    boxes = {{{0, 0, 0}, {1, has("carpet") ? 1.0f / 16 : 1.0f / 16, 1}}};
-                else if (has("daylight_detector"))
-                    boxes = {{{0, 0, 0}, {1, 6.0f / 16, 1}}};
-                else if (has("_bed") && false)
-                    boxes = {};
-                else
+                std::vector<Box> boxes = BlockBoxes(item.name);
+                if (boxes.empty())
                     boxes = {{{0, 0, 0}, {1, top, 1}}};
-                auto face = [&](glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d, glm::vec3 n, int slot,
-                                const Box& bx) {
+                auto face = [&](glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d, glm::vec3 n, int slot) {
                     auto uvOf = [&](glm::vec3 p) -> glm::vec2 {
                         float fu, fv;
                         if (slot == 0) {
@@ -544,7 +747,6 @@ namespace perlin {
                         rect(slot, u0, v0, u1, v1);
                         return {u0 + (u1 - u0) * fu, v0 + (v1 - v0) * fv};
                     };
-                    (void)bx;
                     Quad q;
                     q.p[0] = a;
                     q.p[1] = b;
@@ -559,18 +761,12 @@ namespace perlin {
                 };
                 for (Box bx : boxes) {
                     const glm::vec3 l = bx.lo, h = bx.hi;
-                    face({l.x, h.y, l.z}, {h.x, h.y, l.z}, {h.x, h.y, h.z}, {l.x, h.y, h.z}, {0, 1, 0}, 0,
-                         bx);
-                    face({l.x, l.y, h.z}, {h.x, l.y, h.z}, {h.x, l.y, l.z}, {l.x, l.y, l.z}, {0, -1, 0}, 1,
-                         bx);
-                    face({h.x, h.y, l.z}, {l.x, h.y, l.z}, {l.x, l.y, l.z}, {h.x, l.y, l.z}, {0, 0, -1}, 1,
-                         bx);
-                    face({l.x, h.y, h.z}, {h.x, h.y, h.z}, {h.x, l.y, h.z}, {l.x, l.y, h.z}, {0, 0, 1}, 1,
-                         bx);
-                    face({l.x, h.y, l.z}, {l.x, h.y, h.z}, {l.x, l.y, h.z}, {l.x, l.y, l.z}, {-1, 0, 0}, 2,
-                         bx);
-                    face({h.x, h.y, h.z}, {h.x, h.y, l.z}, {h.x, l.y, l.z}, {h.x, l.y, h.z}, {1, 0, 0}, 2,
-                         bx);
+                    face({l.x, h.y, l.z}, {h.x, h.y, l.z}, {h.x, h.y, h.z}, {l.x, h.y, h.z}, {0, 1, 0}, 0);
+                    face({l.x, l.y, h.z}, {h.x, l.y, h.z}, {h.x, l.y, l.z}, {l.x, l.y, l.z}, {0, -1, 0}, 1);
+                    face({h.x, h.y, l.z}, {l.x, h.y, l.z}, {l.x, l.y, l.z}, {h.x, l.y, l.z}, {0, 0, -1}, 1);
+                    face({l.x, h.y, h.z}, {h.x, h.y, h.z}, {h.x, l.y, h.z}, {l.x, l.y, h.z}, {0, 0, 1}, 1);
+                    face({l.x, h.y, l.z}, {l.x, h.y, h.z}, {l.x, l.y, h.z}, {l.x, l.y, l.z}, {-1, 0, 0}, 2);
+                    face({h.x, h.y, h.z}, {h.x, h.y, l.z}, {h.x, l.y, l.z}, {h.x, l.y, h.z}, {1, 0, 0}, 2);
                 }
                 model.valid = true;
             } else if (sprite->w > 0 && sprite->h > 0 && !sprite->rgba.empty()) {
@@ -643,7 +839,7 @@ namespace perlin {
                 model.valid = true;
             }
         }
-        return items.emplace(key, std::move(model)).first->second;
+        return keep();
     }
 
     bool HandRenderer::BuildSpyglassModel(Model& model) {
@@ -697,20 +893,31 @@ namespace perlin {
         return true;
     }
 
-    void HandRenderer::RenderScope(int width, int height, float partial) {
-        if (!renderer || !scoping || width <= 0 || height <= 0)
+    void HandRenderer::RenderScope(int width, int height, float partial, bool bedrockAnimations) {
+        if (!renderer || !use.scoping || width <= 0 || height <= 0)
             return;
+        if (uiAssets.Generation() != itemGeneration)
+            UnloadLevelResources();
         for (uint32_t mesh : scopeMeshes)
             renderer->UiDestroyMesh(mesh);
         scopeMeshes.clear();
-        if (!scopeTexture) {
-            std::string bytes;
+        const bool bedrockStyle = chooseStyle(*rules, bedrockAnimations) == Style::Bedrock;
+        uint32_t& scope = bedrockStyle ? bedrockScopeTexture : scopeTexture;
+        if (!scope) {
             Texture tex;
-            if (resources::Read("spyglass_scope.png", bytes) &&
-                LoadTextureMemory(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), tex))
-                scopeTexture = renderer->UiCreateTexture(tex.width, tex.height, tex.pixels.data(), false);
+            if (bedrockStyle) {
+                uiAssets.Image("textures/ui/spyglass_scope.png", tex);
+            } else {
+                std::string bytes;
+                if (resources::Read("spyglass_scope.png", bytes))
+                    LoadTextureMemory(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(),
+                                      tex);
+            }
+            if (tex.width > 0 && tex.height > 0)
+                scope = renderer->UiCreateTexture(tex.width, tex.height, tex.pixels.data(), false);
         }
-        const float scale = oScopeScale + (scopeScale - oScopeScale) * partial;
+        const float scale = bedrockStyle ? entity::bedrock::kSpyglassScopeScale
+                                         : oScopeScale + (scopeScale - oScopeScale) * partial;
         const float side = std::floor(static_cast<float>(std::min(width, height)) * scale);
         const float x0 = std::floor((static_cast<float>(width) - side) * 0.5f),
                     y0 = std::floor((static_cast<float>(height) - side) * 0.5f);
@@ -745,7 +952,7 @@ namespace perlin {
             d.mesh = mesh0;
             renderer->UiSubmit(UiLayer::Gui, d);
         }
-        if (scopeTexture) {
+        if (scope) {
             v.clear();
             idx.clear();
             quad(x0, y0, x1, y1, white, 0, 0, 1, 1);
@@ -755,7 +962,9 @@ namespace perlin {
                 scopeMeshes.push_back(mesh1);
                 UiDraw d;
                 d.mesh = mesh1;
-                d.texture = scopeTexture;
+                d.texture = scope;
+                d.premultiplied = false;
+                d.blend = 1;
                 renderer->UiSubmit(UiLayer::Gui, d);
             }
         }

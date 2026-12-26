@@ -55,6 +55,8 @@ namespace perlin {
         }
 
         constexpr int kCloudCullBlockCells = 4;
+        // The part of the cloud radius that the camera may drift before the blocks are chosen again.
+        constexpr float kCloudViewMargin = 0.125f;
     }
 
     std::vector<PositionVertex> BuildSkyDisc(float y) {
@@ -226,11 +228,34 @@ namespace perlin {
         return out;
     }
 
+    float BedrockCloudDrift(double gameTicks, int width) {
+        // One 16-block texel every 800 ticks. Wrap before converting to float.
+        return (static_cast<float>(std::fmod(gameTicks, width * 800.0)) / 1.5f) * 0.03f;
+    }
+
     CloudFrame ComputeCloudFrame(double cameraX, double cameraY, double cameraZ, float bottomY,
-                                 double gameTicks, const CloudTexture& texture) {
+                                 double gameTicks, const CloudTexture& texture, bool bedrock) {
         CloudFrame frame;
         if (texture.width <= 0 || texture.height <= 0)
             return frame;
+
+        frame.bedrock = bedrock;
+        if (bedrock) {
+            // The Bedrock mesh is anchored to the chunk containing the drifting camera.
+            const float size = CloudCellSize(true);
+            const double x = cameraX + BedrockCloudDrift(gameTicks, texture.width);
+            const auto locate = [size](double pos, int extent, int& cell, float& fraction) {
+                const double index = std::floor(pos / size);
+                cell = FloorMod(static_cast<int>(std::fmod(index, extent)), extent);
+                fraction = static_cast<float>(pos - index * size);
+            };
+            locate(x, texture.width, frame.cellX, frame.xInCell);
+            locate(cameraZ, texture.height, frame.cellZ, frame.zInCell);
+            frame.relativeBottomY = static_cast<float>(bottomY - cameraY);
+            frame.position =
+                cameraY >= std::floor(bottomY) + 1.0 ? CloudCameraPos::Above : CloudCameraPos::Below;
+            return frame;
+        }
 
         const float relativeBottom = static_cast<float>(bottomY - cameraY);
         const float relativeTop = relativeBottom + kCloudCellHeight;
@@ -267,43 +292,66 @@ namespace perlin {
         constexpr float kFaceShade[6] = {0.7f, 1.0f, 0.8f, 0.8f, 0.9f, 0.9f};
         enum Direction { Down, Up, North, South, West, East };
 
+        // Bedrock clamps 0.75 + 0.275 * (1 + ny) + 0.1 * (nz² - nx²)
+        // and truncates to an eight-bit channel before drawing.
+        constexpr float kBedrockShade[6] = {191 / 255.0f, 1.0f, 1.0f, 1.0f, 235 / 255.0f, 235 / 255.0f};
+
         int CloudRadiusCells(int rangeChunks) {
             return static_cast<int>(std::ceil(static_cast<float>(rangeChunks * 16) / kCloudCellSize));
         }
 
-        struct CloudBuilder {
-            const CloudTexture& texture;
-            CloudMesh& mesh;
-
-            bool Empty(int x, int y) const {
-                return !texture.solid[static_cast<size_t>(FloorMod(x, texture.width)) +
-                                      static_cast<size_t>(FloorMod(y, texture.height)) * texture.width];
+        void AddCloudFace(CloudMesh& mesh, float x, float z, float size, Direction direction, bool inside,
+                          float shade) {
+            const float xs[2] = {x, size + x}, ys[2] = {0.0f, kCloudCellHeight}, zs[2] = {z, size + z};
+            const size_t first = mesh.vertices.size();
+            mesh.vertices.resize(first + 4);
+            TextureVertex* face = &mesh.vertices[first];
+            for (int q = 0; q < 4; q++) {
+                const int index = direction * 4 + (inside ? 3 - q : q);
+                face[q] = {xs[(kPackedX >> index) & 1], ys[(kPackedY >> index) & 1],
+                           zs[(kPackedZ >> index) & 1], shade, 0.0f};
             }
+        }
 
-            void Face(int cellX, int cellZ, Direction direction, bool inside, bool topColor) {
-                const float shade = topColor ? 1.0f : kFaceShade[direction];
-                const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
-                for (int q = 0; q < 4; q++) {
-                    const int index = direction * 4 + (inside ? 3 - q : q);
-                    const float fx = static_cast<float>((kPackedX >> index) & 1);
-                    const float fy = static_cast<float>((kPackedY >> index) & 1);
-                    const float fz = static_cast<float>((kPackedZ >> index) & 1);
-                    mesh.vertices.push_back({fx * kCloudCellSize + static_cast<float>(cellX) * kCloudCellSize,
-                                             fy * kCloudCellHeight,
-                                             fz * kCloudCellSize + static_cast<float>(cellZ) * kCloudCellSize,
-                                             shade, 0.0f});
-                }
+        void AppendCloudIndices(CloudMesh& mesh) {
+            const auto faces = static_cast<uint32_t>(mesh.vertices.size() / 4);
+            mesh.indices.resize(size_t{faces} * 6);
+            uint32_t* out = mesh.indices.data();
+            for (uint32_t base = 0; base < faces * 4; base += 4)
                 for (uint32_t k : {0u, 1u, 2u, 2u, 3u, 0u})
-                    mesh.indices.push_back(base + k);
-            }
-        };
+                    *out++ = base + k;
+        }
+
+        // The texture column of every cell from one before to one after the drawn ones.
+        std::vector<int> WrappedCells(int cell, int extent, int size) {
+            std::vector<int> out(static_cast<size_t>(extent) * 2 + 3);
+            for (int i = 0; i < static_cast<int>(out.size()); i++)
+                out[i] = FloorMod(cell + i - extent - 1, size);
+            return out;
+        }
     }
 
     bool CloudMeshVisible(const Frustum& frustum, float offsetX, float offsetY, float offsetZ,
-                          int rangeChunks) {
-        const float radius = static_cast<float>(CloudRadiusCells(rangeChunks)) * kCloudCellSize;
-        return frustum.Visible(offsetX - radius, offsetY, offsetZ - radius, offsetX + radius + kCloudCellSize,
-                               offsetY + kCloudCellHeight, offsetZ + radius + kCloudCellSize);
+                          int rangeChunks, bool bedrock) {
+        const float size = CloudCellSize(bedrock);
+        const float radius = static_cast<float>(bedrock ? rangeChunks : CloudRadiusCells(rangeChunks)) * size;
+        return frustum.Visible(offsetX - radius, offsetY, offsetZ - radius, offsetX + radius + size,
+                               offsetY + kCloudCellHeight, offsetZ + radius + size);
+    }
+
+    uint32_t CloudColor(const std::array<float, 4>& color, float shade) {
+        const auto byte = [](float v) {
+            return static_cast<uint32_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+        };
+        return byte(color[0] * shade) | (byte(color[1] * shade) << 8) | (byte(color[2] * shade) << 16) |
+               (byte(color[3]) << 24);
+    }
+
+    bool SameCloudColors(const std::array<float, 4>& a, const std::array<float, 4>& b) {
+        const auto same = [&](float shade) {
+            return CloudColor(a, shade) == CloudColor(b, shade);
+        };
+        return a == b || (std::ranges::all_of(kFaceShade, same) && std::ranges::all_of(kBedrockShade, same));
     }
 
     CloudMesh BuildCloudMesh(const CloudTexture& texture, const CloudFrame& frame, bool fancy,
@@ -313,44 +361,94 @@ namespace perlin {
             texture.solid.size() < static_cast<size_t>(texture.width) * texture.height)
             return mesh;
 
-        CloudBuilder builder{texture, mesh};
+        const auto& mask = frame.bedrock && texture.bedrockSolid.size() == texture.solid.size()
+                               ? texture.bedrockSolid
+                               : texture.solid;
         const int radiusCells = CloudRadiusCells(rangeChunks);
+        const int extent = frame.bedrock ? rangeChunks : radiusCells;
+        const int minBlock = FloorDiv(-extent, kCloudCullBlockCells);
+        const size_t side = static_cast<size_t>(FloorDiv(extent, kCloudCullBlockCells) - minBlock + 1);
+        constexpr uint32_t noBlock = ~0u;
+        std::vector<uint32_t> blockAt(side * side, noBlock);
+        const std::vector<int> columns = WrappedCells(frame.cellX, extent, texture.width);
+        const std::vector<int> rows = WrappedCells(frame.cellZ, extent, texture.height);
+        const float size = CloudCellSize(frame.bedrock);
 
+        const auto solid = [&](int rx, int rz) {
+            return mask[static_cast<size_t>(columns[rx + extent + 1]) +
+                        static_cast<size_t>(rows[rz + extent + 1]) * texture.width] != 0;
+        };
         const auto buildCell = [&](int rx, int rz) {
-            const int ix = FloorMod(frame.cellX + rx, texture.width);
-            const int iy = FloorMod(frame.cellZ + rz, texture.height);
-            if (!texture.solid[static_cast<size_t>(ix) + static_cast<size_t>(iy) * texture.width])
+            if (!solid(rx, rz))
                 return;
-            if (!fancy) {
-                builder.Face(rx, rz, Down, false, true);
+            const float x = static_cast<float>(rx) * size, z = static_cast<float>(rz) * size;
+            const auto face = [&](Direction direction, bool inside = false) {
+                AddCloudFace(mesh, x, z, size, direction, inside,
+                             frame.bedrock ? kBedrockShade[direction]
+                             : fancy       ? kFaceShade[direction]
+                                           : 1.0f);
+            };
+            if (frame.bedrock) {
+                const bool above = frame.position == CloudCameraPos::Above;
+                face(above ? Up : Down);
+                if (!fancy)
+                    return;
+                // Keep all exposed walls, including those facing away from the current camera.
+                // The GPU culls back faces while the mesh follows the camera across a cell.
+                if (!solid(rx, rz - 1))
+                    face(North);
+                if (!solid(rx, rz + 1))
+                    face(South);
+                if (!solid(rx - 1, rz))
+                    face(West);
+                if (!solid(rx + 1, rz))
+                    face(East);
                 return;
             }
-            const int cx = frame.cellX + rx;
-            const int cz = frame.cellZ + rz;
+            if (!fancy) {
+                face(Down);
+                return;
+            }
             if (frame.position != CloudCameraPos::Below)
-                builder.Face(rx, rz, Up, false, false);
+                face(Up);
             if (frame.position != CloudCameraPos::Above)
-                builder.Face(rx, rz, Down, false, false);
-            if (builder.Empty(cx, cz - 1) && rz > 0)
-                builder.Face(rx, rz, North, false, false);
-            if (builder.Empty(cx, cz + 1) && rz < 0)
-                builder.Face(rx, rz, South, false, false);
-            if (builder.Empty(cx - 1, cz) && rx > 0)
-                builder.Face(rx, rz, West, false, false);
-            if (builder.Empty(cx + 1, cz) && rx < 0)
-                builder.Face(rx, rz, East, false, false);
+                face(Down);
+            if (rz > 0 && !solid(rx, rz - 1))
+                face(North);
+            if (rz < 0 && !solid(rx, rz + 1))
+                face(South);
+            if (rx > 0 && !solid(rx - 1, rz))
+                face(West);
+            if (rx < 0 && !solid(rx + 1, rz))
+                face(East);
             if (std::abs(rx) <= 1 && std::abs(rz) <= 1)
                 for (int d = 0; d < 6; d++)
-                    builder.Face(rx, rz, static_cast<Direction>(d), true, false);
+                    face(static_cast<Direction>(d), true);
         };
         const auto tryBuild = [&](int rx, int rz) {
             const auto before = static_cast<uint32_t>(mesh.vertices.size() / 4);
             buildCell(rx, rz);
             const auto after = static_cast<uint32_t>(mesh.vertices.size() / 4);
-            if (after > before)
-                mesh.cells.push_back(
-                    {static_cast<int16_t>(rx), static_cast<int16_t>(rz), before, after - before});
+            if (after == before)
+                return;
+            const int bx = FloorDiv(rx, kCloudCullBlockCells), bz = FloorDiv(rz, kCloudCullBlockCells);
+            uint32_t& block =
+                blockAt[static_cast<size_t>(bz - minBlock) * side + static_cast<size_t>(bx - minBlock)];
+            if (block == noBlock) {
+                block = static_cast<uint32_t>(mesh.blocks.size());
+                mesh.blocks.push_back({static_cast<int16_t>(bx), static_cast<int16_t>(bz), 0});
+            }
+            mesh.blocks[block].faceCount += after - before;
+            mesh.cells.push_back({before, after - before, block});
         };
+
+        if (frame.bedrock) {
+            for (int z = -rangeChunks; z < rangeChunks; ++z)
+                for (int x = -rangeChunks; x < rangeChunks; ++x)
+                    tryBuild(x, z);
+            AppendCloudIndices(mesh);
+            return mesh;
+        }
 
         for (int ring = 0; ring <= 2 * radiusCells; ring++)
             for (int rx = -ring; rx <= ring; rx++) {
@@ -361,57 +459,73 @@ namespace perlin {
                     tryBuild(rx, -rz);
                 tryBuild(rx, rz);
             }
+        AppendCloudIndices(mesh);
         return mesh;
     }
 
-    uint32_t CloudCullBlocks(const std::vector<CloudCell>& cells, const Frustum& frustum, float offsetX,
-                             float offsetY, float offsetZ, CloudCullGrid& grid) {
-        int extent = 0;
-        for (const CloudCell& c : cells)
-            extent = std::max({extent, std::abs(static_cast<int>(c.x)), std::abs(static_cast<int>(c.z))});
-        grid.minBlock = FloorDiv(-extent, kCloudCullBlockCells);
-        grid.side = FloorDiv(extent, kCloudCullBlockCells) - grid.minBlock + 1;
-        grid.state.assign(static_cast<size_t>(grid.side) * static_cast<size_t>(grid.side), 0);
+    uint32_t CloudCullBlocks(const std::vector<CloudBlock>& blocks, const Frustum& frustum, float offsetX,
+                             float offsetY, float offsetZ, std::vector<uint8_t>& visible, bool bedrock) {
         // One block unit of padding: a rounding error in the plane test can never
         // discard a face that reaches the clip volume.
         constexpr float kPad = 1.0f;
-        constexpr float kBlockSize = static_cast<float>(kCloudCullBlockCells) * kCloudCellSize;
+        const float kBlockSize = static_cast<float>(kCloudCullBlockCells) * CloudCellSize(bedrock);
+        visible.resize(blocks.size());
         uint32_t kept = 0;
-        for (const CloudCell& c : cells) {
-            const int bx = FloorDiv(c.x, kCloudCullBlockCells);
-            const int bz = FloorDiv(c.z, kCloudCullBlockCells);
-            uint8_t& state =
-                grid.state[static_cast<size_t>(bz - grid.minBlock) * static_cast<size_t>(grid.side) +
-                           static_cast<size_t>(bx - grid.minBlock)];
-            if (!state) {
-                const float x0 = static_cast<float>(bx) * kBlockSize + offsetX;
-                const float z0 = static_cast<float>(bz) * kBlockSize + offsetZ;
-                const bool visible =
-                    frustum.Visible(x0 - kPad, offsetY - kPad, z0 - kPad, x0 + kBlockSize + kPad,
-                                    offsetY + kCloudCellHeight + kPad, z0 + kBlockSize + kPad);
-                state = static_cast<uint8_t>(visible ? 1 : 2);
-            }
-            if (state == 1)
-                kept += c.faceCount;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            const float x0 = static_cast<float>(blocks[i].x) * kBlockSize + offsetX;
+            const float z0 = static_cast<float>(blocks[i].z) * kBlockSize + offsetZ;
+            visible[i] = frustum.Visible(x0 - kPad, offsetY - kPad, z0 - kPad, x0 + kBlockSize + kPad,
+                                         offsetY + kCloudCellHeight + kPad, z0 + kBlockSize + kPad);
+            if (visible[i])
+                kept += blocks[i].faceCount;
         }
         return kept;
     }
 
-    namespace {
-        bool CloudCellKept(const CloudCell& c, const CloudCullGrid& grid) {
-            const int bx = FloorDiv(c.x, kCloudCullBlockCells) - grid.minBlock;
-            const int bz = FloorDiv(c.z, kCloudCullBlockCells) - grid.minBlock;
-            return bx >= 0 && bz >= 0 && bx < grid.side && bz < grid.side &&
-                   grid.state[static_cast<size_t>(bz) * static_cast<size_t>(grid.side) +
-                              static_cast<size_t>(bx)] == 1;
-        }
+    bool UpdateCloudView(CloudView& view, const std::vector<CloudBlock>& blocks, const Frustum& frustum,
+                         float offsetX, float offsetY, float offsetZ, std::vector<uint8_t>& visible,
+                         bool bedrock) {
+        const auto covers = [&] {
+            // Leaves one block unit for rounding errors.
+            const float allowed = view.reach * kCloudViewMargin - 1.0f;
+            for (int i = 0; i < 6; ++i) {
+                const float* was = view.planes[i];
+                const float* now = frustum.planes[i];
+                const float shift =
+                    (now[0] * offsetX + now[1] * offsetY + now[2] * offsetZ + now[3]) -
+                    (was[0] * view.offset[0] + was[1] * view.offset[1] + was[2] * view.offset[2] + was[3]);
+                const float turn =
+                    std::abs(now[0] - was[0]) + std::abs(now[1] - was[1]) + std::abs(now[2] - was[2]);
+                if (!(std::abs(shift) + turn * view.reach <= allowed))
+                    return false;
+            }
+            return true;
+        };
+        if (view.valid && covers())
+            return false;
+
+        int cells = 0;
+        for (const CloudBlock& block : blocks)
+            cells = std::max(
+                {cells, std::abs(block.x), std::abs(block.x + 1), std::abs(block.z), std::abs(block.z + 1)});
+        view.reach = static_cast<float>(cells * kCloudCullBlockCells) * CloudCellSize(bedrock);
+        std::copy_n(&frustum.planes[0][0], 24, &view.planes[0][0]);
+        view.offset[0] = offsetX;
+        view.offset[1] = offsetY;
+        view.offset[2] = offsetZ;
+        Frustum wider = frustum;
+        for (auto& plane : wider.planes)
+            plane[3] += view.reach * kCloudViewMargin;
+        view.faceCount = CloudCullBlocks(blocks, wider, offsetX, offsetY, offsetZ, visible, bedrock);
+        view.valid = true;
+        return true;
     }
 
-    uint32_t VisibleCloudFaceRanges(const std::vector<CloudCell>& cells, const CloudCullGrid& grid,
+    uint32_t VisibleCloudFaceRanges(const std::vector<CloudCell>& cells, const std::vector<uint8_t>& visible,
                                     size_t maxRanges, std::vector<CloudFaceRange>& out) {
         out.clear();
         for (const CloudCell& c : cells) {
-            if (!c.faceCount || !CloudCellKept(c, grid))
+            if (!c.faceCount || !visible[c.block])
                 continue;
             if (!out.empty() && out.back().first + out.back().count == c.firstFace)
                 out.back().count += c.faceCount;
@@ -450,16 +564,18 @@ namespace perlin {
         return covered;
     }
 
-    void AppendVisibleCloudIndices(const std::vector<CloudCell>& cells, const CloudCullGrid& grid,
+    void AppendVisibleCloudIndices(const std::vector<CloudCell>& cells, const std::vector<uint8_t>& visible,
                                    std::vector<uint32_t>& out) {
+        size_t at = out.size(), faces = 0;
+        for (const CloudCell& c : cells)
+            faces += visible[c.block] ? c.faceCount : 0;
+        out.resize(at + faces * 6);
         for (const CloudCell& c : cells) {
-            if (!CloudCellKept(c, grid))
+            if (!visible[c.block])
                 continue;
-            for (uint32_t f = c.firstFace, end = c.firstFace + c.faceCount; f < end; ++f) {
-                const uint32_t base = f * 4;
+            for (uint32_t f = c.firstFace, end = c.firstFace + c.faceCount; f < end; ++f)
                 for (uint32_t k : {0u, 1u, 2u, 2u, 3u, 0u})
-                    out.push_back(base + k);
-            }
+                    out[at++] = f * 4 + k;
         }
     }
 }

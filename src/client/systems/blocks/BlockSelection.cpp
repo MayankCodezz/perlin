@@ -1,7 +1,11 @@
+#include "client/systems/blocks/BlockOutlineShape.hpp"
+#include "world/movement/java/1.20.1/Physics.hpp"
 #include "client/systems/blocks/BlockPassability.hpp"
 #include "client/systems/blocks/BlockCollision.hpp"
+#include "world/movement/LidWorld.hpp"
 #include "world/movement/VoxelShapes.hpp"
 #include "world/movement/java/1.8.9/Collision.hpp"
+#include "world/movement/java/1.8.9/Selection.hpp"
 #include "world/movement/java/1.12.2/Collision.hpp"
 #include "network/java/JavaVersions.hpp"
 #include "world/movement/BambooShape.hpp"
@@ -12,10 +16,11 @@
 #include "util/Paths.hpp"
 #include "util/Resources.hpp"
 #include "util/ResourcePaths.hpp"
-#include "world/level/block/BlockPalette.hpp"
+#include "world/level/block/Blocks.hpp"
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -167,6 +172,7 @@ namespace perlin {
         struct SelectionTable {
             struct Shape {
                 uint8_t pick = 1;
+                std::optional<physics::Box> outline;
                 std::vector<physics::Box> boxes;
             };
             std::vector<Shape> shapes;
@@ -200,8 +206,14 @@ namespace perlin {
                         std::memcpy(v, d + p, 24);
                         s.boxes.push_back({v[0], v[1], v[2], v[3], v[4], v[5]});
                     }
-                    if (d[p++])
-                        p += 24;
+                    if (d[p++]) {
+                        float v[6];
+                        if (!have(sizeof(v)))
+                            return t;
+                        std::memcpy(v, d + p, sizeof(v));
+                        s.outline = physics::Box{v[0], v[1], v[2], v[3], v[4], v[5]};
+                        p += sizeof(v);
+                    }
                     t.shapes.push_back(std::move(s));
                 }
                 t.byHash.reserve(recordCount);
@@ -216,6 +228,20 @@ namespace perlin {
             }();
             return table;
         }
+
+        const SelectionTable::Shape* SelectionFor(uint16_t id) {
+            const auto& t = Selections();
+            const auto& palette = BlockRegistry::Instance();
+            auto it = t.byHash.find(palette.Hash(id));
+            if (it == t.byHash.end())
+                it = t.byHash.find(palette.CurrentHash(id));
+            return it != t.byHash.end() && it->second < t.shapes.size() ? &t.shapes[it->second] : nullptr;
+        }
+    }
+
+    const physics::Box* BlockOutlineShape(uint16_t id) {
+        const auto* shape = SelectionFor(id);
+        return shape && shape->outline ? &*shape->outline : nullptr;
     }
 
     physics::bds::ScaffoldingCell LevelCollision::ClimberCell(int x, int y, int z) const {
@@ -224,7 +250,7 @@ namespace perlin {
         const auto id = level.GetBlock(x, y, z, loaded);
         if (!loaded || id == 0)
             return Cell::Air;
-        const auto name = BlockPalette::Instance().Name(id);
+        const auto& name = BlockRegistry::Instance().Name(id);
         if (name == "minecraft:scaffolding" || name == "scaffolding")
             return Cell::Scaffold;
         if (name == "minecraft:powder_snow" || name == "powder_snow")
@@ -238,9 +264,32 @@ namespace perlin {
     }
 
     bool LevelCollision::Selection(int x, int y, int z, std::vector<physics::Box>& out) const {
+        if (!BlockSelection(x, y, z, out))
+            return false;
+        if (const auto* lid = physics::FindLid(level.ShulkerLids(), x, y, z))
+            out.assign(1, physics::OpenBox(*lid));
+        return true;
+    }
+
+    bool LevelCollision::BlockSelection(int x, int y, int z, std::vector<physics::Box>& out) const {
         out.clear();
+        if (level.JavaProtocol() == static_cast<uint32_t>(java::Version::Release1201)) {
+            if (const auto states = level.JavaStatesSnapshot(x >> 4, z >> 4)) {
+                const auto state = states->WireState(x, y, z);
+                if (state != UINT16_MAX) {
+                    out = physics::java1201::Selection(state, x, z);
+                    return !out.empty();
+                }
+            }
+        }
         if (const auto raw = level.GetJavaBlock(x, y, z)) {
             using namespace physics::java189;
+            if (level.JavaProtocol() == static_cast<uint32_t>(java::Version::Release189)) {
+                out = SelectionBoxes(*raw, x, y, z, [&](int bx, int by, int bz) {
+                    return level.GetJavaBlock(bx, by, bz).value_or(0);
+                });
+                return !out.empty();
+            }
             const int legacy = BlockId(*raw), meta = Meta(*raw);
             if (legacy == 0 || (legacy >= 8 && legacy <= 11))
                 return false;
@@ -281,9 +330,13 @@ namespace perlin {
             return false;
         // Water and lava are never targeted like blocks (they cannot be mined or placed against), whatever
         // selection shape a server or table gives them; aiming at fluids is the caller's FluidAim.
-        if (QueryMain(x, y, z).fluid != 0)
+        const physics::BlockShape shape = QueryMain(x, y, z);
+        if (shape.fluid != 0)
             return false;
         const Info& info = Lookup(id, blocks);
+        // Unresolved runtime IDs behave as air even when their local ID is nonzero.
+        if (info.shape.isAir)
+            return false;
         if (info.selectionDefined) {
             out = info.selection;
             if (info.selectionUsesOffset) {
@@ -294,19 +347,13 @@ namespace perlin {
             return !out.empty();
         }
         if (info.kind == Kind::Plain || info.kind == Kind::Door) {
-            const SelectionTable& t = Selections();
-            auto it = t.byHash.find(BlockPalette::Instance().NetworkId(id));
-            if (it == t.byHash.end())
-                it = t.byHash.find(BlockPalette::Instance().CurrentHash(id));
-            if (it != t.byHash.end()) {
-                const SelectionTable::Shape& s = t.shapes[it->second];
-                if (s.pick != 1 || s.boxes.empty())
+            if (const auto* s = SelectionFor(id)) {
+                if (s->pick != 1 || s->boxes.empty())
                     return false;
-                out = s.boxes;
+                out = s->boxes;
                 return true;
             }
         }
-        const physics::BlockShape shape = QueryMain(x, y, z);
         if (shape.Empty()) {
             out.push_back({0, 0, 0, 1, 1, 1});
             return true;

@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace perlin::ui::draw {
@@ -29,6 +30,10 @@ namespace perlin::ui::draw {
         }
     };
 
+    struct Bounds {
+        float left, top, right, bottom;
+    };
+
     struct Batch {
         uint32_t texture = 0;
         bool glint = false;
@@ -39,6 +44,7 @@ namespace perlin::ui::draw {
         std::vector<UiVertex> vertices;
         std::vector<uint32_t> indices;
         uint32_t mesh = 0;
+        Bounds bounds{};
     };
 
     struct ImageSpec {
@@ -61,7 +67,7 @@ namespace perlin::ui::draw {
 
     class Canvas final : public TextSink {
     public:
-        Canvas(TextureSource& textures, std::vector<Batch>& out);
+        Canvas(TextureSource& textures, std::vector<Batch>& out, std::vector<Batch>* spare = nullptr);
 
         int Device() const override {
             return device;
@@ -80,7 +86,7 @@ namespace perlin::ui::draw {
         void Gradient(float x, float y, float w, float h, bool vertical, Color a, Color b);
         void Image(const ImageSpec& spec);
         void Item(const std::string& key, float x, float y, float w, float h, float alpha, bool glint);
-        float Text(const Face& face, const std::string& text, float x, float baseline, Color color);
+        float Text(const Face& face, std::string_view text, float x, float baseline, Color color);
 
         void PushClip(float x0, float y0, float x1, float y1);
         void PopClip();
@@ -106,15 +112,23 @@ namespace perlin::ui::draw {
             bool on;
             int r[4];
         };
-        Batch& Current(uint32_t texture, bool glint);
+        bool Outside(Bounds box) const;
+        Batch& Current(uint32_t texture, bool glint, Bounds box);
         static void Append(Batch& b, const std::array<float, 8>& xy, const std::array<float, 8>& uv,
                            uint32_t color);
 
         TextureSource& tex;
         std::vector<Batch>& out;
+        std::vector<Batch>* spare;
         int device;
         UiLayer layer = UiLayer::Gui;
         int shift = -1;
+        uint32_t whiteHandle = 0;
+        uint32_t White() {
+            if (!whiteHandle)
+                whiteHandle = tex.Get("mc:white").handle;
+            return whiteHandle;
+        }
         bool starved = false;
         std::vector<Scissor> scissors;
     };

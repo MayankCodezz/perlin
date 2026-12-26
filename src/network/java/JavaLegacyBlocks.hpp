@@ -8,6 +8,9 @@
 #include <vector>
 #include <utility>
 namespace perlin::java {
+    inline bool ShulkerBox(int id) {
+        return id >= 219 && id <= 234;
+    }
     // Legacy numeric registry. Translate into the shared renderer's modern block names.
     inline std::string LegacyBlock(uint16_t state) {
         static constexpr std::string_view names[] = {"air",
@@ -450,6 +453,10 @@ namespace perlin::java {
                 number("output_lit_bit", id == 150);
             break;
         }
+        case 90:
+            if (m == 1 || m == 2)
+                text("portal_axis", m == 1 ? "x" : "z");
+            break;
         case 92:
             number("bite_counter", std::min(m, 6));
             break;
@@ -555,13 +562,29 @@ namespace perlin::java {
     }
     inline bool ContextualBlock(uint16_t state) {
         using namespace physics::java189;
-        const int id = BlockId(state);
-        return Stair(id) || Door(id) || Fence(id) || Pane(id) || Gate(id) || id == 139 || id == 51 ||
-               id == 175;
+        static constexpr auto contextual = [] {
+            std::array<bool, 256> ids{};
+            for (int id = 0; id < 256; id++)
+                ids[id] = Stair(id) || Door(id) || Fence(id) || Pane(id) || Gate(id) || id == 139 ||
+                          id == 51 || id == 175;
+            return ids;
+        }();
+        const auto id = static_cast<size_t>(BlockId(state));
+        return id < contextual.size() && contextual[id];
     }
     // Avoid constructing block names and property strings on a cache hit.
     using AppearanceKey = std::array<uint16_t, 7>;
-    template <class Get> AppearanceKey LegacyAppearanceKey(uint16_t state, const Get& at) {
+    struct AppearanceKeyHash {
+        size_t operator()(const AppearanceKey& key) const noexcept {
+            uint64_t hash = 0;
+            for (const auto state : key)
+                hash = (hash ^ state) * 0x9e3779b97f4a7c15ull;
+            return static_cast<size_t>(hash ^ (hash >> 32));
+        }
+    };
+    template <class Get>
+    AppearanceKey LegacyAppearanceKey(uint16_t state, const Get& at,
+                                      physics::java189::ConnectionRule joins = physics::java189::Connects) {
         using namespace physics::java189;
         AppearanceKey key{};
         key[0] = state;
@@ -588,7 +611,7 @@ namespace perlin::java {
             }
         } else if (Fence(id) || Pane(id) || id == 139) {
             horizontal([&](uint16_t raw) -> uint16_t {
-                return Connects(id, BlockId(raw)) ? 16 : 0;
+                return joins(id, BlockId(raw)) ? 16 : 0;
             });
             if (id == 139)
                 key[5] = BlockId(at(0, 1, 0)) ? 16 : 0;

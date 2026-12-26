@@ -4,11 +4,12 @@
 #include "client/ui/TenFont.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 
 namespace perlin::ui::draw {
-    Face FaceFromFamily(const std::string& family, float size, bool bold, bool italic) {
+    Face FaceFromFamily(std::string_view family, float size, bool bold, bool italic) {
         Face face;
         for (auto kind : kThemeFonts) {
             const std::string_view prefix = FontFamily(kind);
@@ -24,7 +25,7 @@ namespace perlin::ui::draw {
         face.italic = italic;
         face.size = std::max(size, 1.0f);
         if (const size_t at = family.rfind("-size-"); at != std::string::npos) {
-            const float requested = std::strtof(family.c_str() + at + 6, nullptr);
+            const float requested = std::strtof(std::string(family.substr(at + 6)).c_str(), nullptr);
             if (std::isfinite(requested) && requested > 0 && requested <= 4096)
                 face.size = requested;
         }
@@ -49,7 +50,7 @@ namespace perlin::ui::draw {
         return m;
     }
 
-    float ExactStringWidth(const Face& face, const std::string& text) {
+    float ExactStringWidth(const Face& face, std::string_view text) {
         if (face.font != FontKind::Bitmap) {
             TenFont& ten = TenFont::Instance(face.font);
             ten.EnsureLoaded();
@@ -81,21 +82,38 @@ namespace perlin::ui::draw {
             return p & 0xFF000000u;
         }
 
-        uint32_t Ink(uint32_t p, bool colored) {
+        // How a pass is tinted: the main pass draws a coloured glyph (a private-use glyph page) in its own colours,
+        // the shadow pass at a quarter brightness and the outline pass in black, as the text colour would be.
+        enum class Pass { Main, Shadow, Outline };
+
+        uint32_t Ink(uint32_t p, bool colored, Pass pass = Pass::Main) {
             if (!colored)
                 return p;
             const uint32_t a = p >> 24;
-            return (a << 24) | (a << 16) | (a << 8) | a;
+            const uint32_t v = pass == Pass::Main ? a : pass == Pass::Shadow ? a / 4 : 0;
+            return (a << 24) | (v << 16) | (v << 8) | v;
         }
 
-        float EmitBitmap(const Face& f, const std::string& text, float x, float baseline, uint32_t main,
+        float EmitBitmap(const Face& f, std::string_view text, float x, float baseline, uint32_t main,
                          TextSink& sink) {
             const float s = f.size / 8.0f;
             const McFont& font = McFont::Instance();
-            size_t gi = 0;
+            // Populate the atlas before binding it, and decode common HUD runs once
+            // across the shadow, outline and main passes. Dynamic glyphs may be
+            // evicted during population, so never retain pointers to them.
+            std::array<uint32_t, 128> codepoints;
+            size_t count = 0, gi = 0;
             uint32_t gc;
-            while (McFont::Next(text, gi, gc))
-                font.Get(gc);
+            while (McFont::Next(text, gi, gc)) {
+                if (count < codepoints.size())
+                    codepoints[count] = gc;
+                ++count;
+                // ASCII resolves entirely from the static sheet or fallback.
+                if (gc >= 0x80)
+                    font.Get(gc);
+            }
+            const bool cached = count <= codepoints.size();
+            const bool javaMetrics = McFont::JavaMetrics();
             const uint32_t texture = sink.Texture("mcfont:atlas#" + std::to_string(font.Version()));
             const float device = static_cast<float>(std::max(1, sink.Device()));
             // The layout and every colored run share the same fractional GUI scale.
@@ -104,17 +122,19 @@ namespace perlin::ui::draw {
             const auto snap = [&](float v) {
                 return std::round(v * device) / device;
             };
-            const auto quads = [&](float ox, float oy, uint32_t c) {
+            const auto quads = [&](float ox, float oy, uint32_t c, Pass kind) {
                 float pen = 0;
                 size_t i = 0;
                 uint32_t cp;
-                while (McFont::Next(text, i, cp)) {
+                while (cached ? i < count : McFont::Next(text, i, cp)) {
+                    if (cached)
+                        cp = codepoints[i++];
                     const McFont::Glyph& g = font.Get(cp);
                     if (g.width > 0) {
                         const float gx = x + pen + ox + g.left * kGeo;
                         const float gy = baseline - 7.0f * kGeo + oy + g.top * kGeo;
                         const float w = g.width * kGeo, h = g.height * kGeo;
-                        const uint32_t ink = Ink(c, g.colored);
+                        const uint32_t ink = Ink(c, g.colored, kind);
                         for (int pass = 0; pass < (f.bold ? 2 : 1); pass++) {
                             const float bx = gx + pass * kGeo;
                             if (!f.italic) {
@@ -134,26 +154,25 @@ namespace perlin::ui::draw {
                         }
                     }
                     {
-                        const float adv =
-                            McFont::JavaMetrics() ? font.Advance(cp) : static_cast<float>(g.advance);
+                        const float adv = javaMetrics ? font.Advance(cp) : static_cast<float>(g.advance);
                         pen += (adv + (f.bold && adv > 0 ? 1.0f : 0.0f)) * kGeo;
                     }
                 }
                 return pen;
             };
             if (f.shadow)
-                quads(kGeo, kGeo, Shade(main));
+                quads(kGeo, kGeo, Shade(main), Pass::Shadow);
             if (f.outline) {
                 const uint32_t black = Black(main);
-                quads(kGeo, 0, black);
-                quads(-kGeo, 0, black);
-                quads(0, kGeo, black);
-                quads(0, -kGeo, black);
+                quads(kGeo, 0, black, Pass::Outline);
+                quads(-kGeo, 0, black, Pass::Outline);
+                quads(0, kGeo, black, Pass::Outline);
+                quads(0, -kGeo, black, Pass::Outline);
             }
-            return quads(0, 0, main);
+            return quads(0, 0, main, Pass::Main);
         }
 
-        float EmitTen(const Face& f, const std::string& text, float x, float baseline, uint32_t main,
+        float EmitTen(const Face& f, std::string_view text, float x, float baseline, uint32_t main,
                       TextSink& sink) {
             TenFont& ten = TenFont::Instance(f.font);
             ten.EnsureLoaded();
@@ -163,20 +182,20 @@ namespace perlin::ui::draw {
             const TenFont::Page* page = ten.PageFor(emPx);
             if (!page || page->rgba.empty())
                 return 0;
+            const auto& fallbackFont = McFont::Instance();
             const float k = f.size / static_cast<float>(page->emPx);
             size_t gi = 0;
             uint32_t gc;
             while (McFont::Next(text, gi, gc))
                 if (!page->glyphs.contains(gc))
-                    McFont::Instance().Get(gc);
+                    fallbackFont.Get(gc);
             const uint32_t texture =
                 sink.Texture(std::string("mcvector:") + FontFamily(f.font) + "#" + std::to_string(emPx));
-            const uint32_t fallback =
-                sink.Texture("mcfont:atlas#" + std::to_string(McFont::Instance().Version()));
+            const uint32_t fallback = sink.Texture("mcfont:atlas#" + std::to_string(fallbackFont.Version()));
             const auto snap = [&](float v) {
                 return std::round(v * device) / device;
             };
-            const auto quads = [&](float ox, float oy, uint32_t c) {
+            const auto quads = [&](float ox, float oy, uint32_t c, Pass kind) {
                 const float baseX = x + ox;
                 const float baseY = baseline + oy;
                 float pen = 0;
@@ -193,13 +212,13 @@ namespace perlin::ui::draw {
                         pen += ten.Advance(cp, s);
                         continue;
                     }
-                    const McFont::Glyph& mg = McFont::Instance().Get(cp);
+                    const McFont::Glyph& mg = fallbackFont.Get(cp);
                     if (mg.width > 0) {
                         const float ks = f.size / 8.0f;
                         sink.Quad(fallback, snap(baseX + pen + mg.left * ks),
                                   snap(baseY - 7.0f * ks + mg.top * ks), static_cast<float>(mg.width) * ks,
                                   static_cast<float>(mg.height) * ks, mg.u0, mg.v0, mg.u1, mg.v1,
-                                  Ink(c, mg.colored));
+                                  Ink(c, mg.colored, kind));
                         pen += static_cast<float>(mg.advance) * ks;
                         continue;
                     }
@@ -208,19 +227,19 @@ namespace perlin::ui::draw {
                 return pen;
             };
             if (f.shadow)
-                quads(k, k, Shade(main));
+                quads(k, k, Shade(main), Pass::Shadow);
             if (f.outline) {
                 const uint32_t black = Black(main);
-                quads(k, 0, black);
-                quads(-k, 0, black);
-                quads(0, k, black);
-                quads(0, -k, black);
+                quads(k, 0, black, Pass::Outline);
+                quads(-k, 0, black, Pass::Outline);
+                quads(0, k, black, Pass::Outline);
+                quads(0, -k, black, Pass::Outline);
             }
-            return quads(0, 0, main);
+            return quads(0, 0, main, Pass::Main);
         }
     }
 
-    float EmitText(const Face& face, const std::string& text, float x, float baseline, Color color,
+    float EmitText(const Face& face, std::string_view text, float x, float baseline, Color color,
                    TextSink& sink) {
         if (text.empty())
             return 0;

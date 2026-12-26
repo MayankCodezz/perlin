@@ -5,13 +5,16 @@
 
 #include "client/systems/i18n/Lang.hpp"
 #include "client/systems/resources/TexturePack.hpp"
+#include "client/systems/resources/ServerPacks.hpp"
 #include "client/ui/Hud.hpp"
 #include "client/ui/TenFont.hpp"
 #include "client/ui/HudData.hpp"
+#include "client/ui/UiAnimation.hpp"
 #include "client/systems/text/McFont.hpp"
 #include "client/systems/sprites/UiAssets.hpp"
 #include "util/Paths.hpp"
 
+#include <iterator>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -132,19 +135,7 @@ namespace perlin::ui {
         };
         services.anim = &anim;
         services.animDef = [this](const std::string& ref, const std::string& ns) -> json::Value {
-            std::string full = ref;
-            if (!full.empty() && full[0] == '@')
-                full.erase(0, 1);
-            if (!full.contains('.'))
-                full = ns + "." + full;
-            if (auto cached = animCache.find(full); cached != animCache.end())
-                return cached->second;
-            BuildReport report;
-            json::Value props = json::Value::MakeObject();
-            if (auto node = BuildTree(library, full, EngineRootVariables(), report))
-                props = node->props;
-            animCache[full] = props;
-            return props;
+            return ResolveAnimation(library, animCache, ref, ns);
         };
         emitter.Register("inventory_item_renderer", [this](const LNode& n, SceneWriter& w) {
             const auto table = items.find(n.collection);
@@ -175,16 +166,24 @@ namespace perlin::ui {
     }
 
     JsonScreens::~JsonScreens() {
+        if (changeProbe.valid())
+            changeProbe.wait();
         if (worker.joinable())
             worker.join();
     }
 
     void JsonScreens::Reset() {
+        if (changeProbe.valid()) {
+            changeProbe.wait();
+            changeProbe = {};
+        }
+        lastProbe = {};
         if (worker.joinable())
             worker.join();
         std::lock_guard lock(mutex);
         state = 0;
         key.clear();
+        evalCache.Reset();
         trees.clear();
         failed.clear();
         overriddenNs.clear();
@@ -203,21 +202,32 @@ namespace perlin::ui {
         for (const std::string& d : serverPackDirs)
             wanted += d + "|";
         wanted += data + "|" + UiAssets::Instance().VanillaRoot() + "|" +
-                  std::to_string(TexturePack::Instance().Generation());
+                  std::to_string(TexturePack::Instance().Generation()) + "|" +
+                  std::to_string(ServerPacks::Instance().Generation());
 
-        if (state.load() == 2 && wanted == key) {
-            static auto lastProbe = std::chrono::steady_clock::now();
-            const auto now = std::chrono::steady_clock::now();
-            if (now - lastProbe < std::chrono::seconds(2))
+        if (changeProbe.valid()) {
+            if (changeProbe.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 return;
-            lastProbe = now;
-            {
-                std::lock_guard lock(mutex);
-                if (!library.Changed())
-                    return;
+            bool changed = false;
+            try {
+                changed = changeProbe.get();
+            } catch (...) {}
+            if (changed && wanted == key) {
+                Log("screens", "ui files changed, reloading");
+                key.clear();
             }
-            Log("screens", "ui files changed, reloading");
-            key.clear();
+        }
+        if (state.load() == 2 && wanted == key) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastProbe >= std::chrono::seconds(3)) {
+                lastProbe = now;
+                // Changed reads only the immutable scan stamps and root list. The
+                // evaluator may continue building trees while the probe runs.
+                changeProbe = std::async(std::launch::async, [this] {
+                    return library.Changed();
+                });
+            }
+            return;
         }
         if (state.load() == 1 || (state.load() != 0 && wanted == key))
             return;
@@ -229,8 +239,7 @@ namespace perlin::ui {
         std::vector<std::string> roots;
         for (size_t i = serverPackDirs.size(); i-- > 0;)
             roots.push_back(serverPackDirs[i] + "/ui");
-        if (const std::string packUi = ExtractPackUi(data, "pack_ui_screens"); !packUi.empty())
-            roots.push_back(packUi + "/ui");
+        std::ranges::copy(ExtractPackUi(data, "pack_ui_screens"), std::back_inserter(roots));
         roots.push_back(data + "/ui");
         roots.push_back(data + "/ui_defaults");
         roots.push_back(UiAssets::Instance().VanillaRoot() + "/ui");
@@ -244,6 +253,7 @@ namespace perlin::ui {
         worker = std::thread([this, roots]() {
             std::lock_guard lock(mutex);
             library.SetRoots(roots);
+            evalCache.Reset();
             trees.clear();
             failed.clear();
             animCache.clear();
@@ -273,13 +283,10 @@ namespace perlin::ui {
 
     const Node* JsonScreens::Tree(const std::string& reference, const Vars* rootVars) {
         std::string key = reference;
-        Vars vars = EngineRootVariables();
         if (rootVars) {
             std::map<std::string, std::string> ordered;
-            for (const auto& [name, value] : *rootVars) {
+            for (const auto& [name, value] : *rootVars)
                 ordered[name] = value.Dump();
-                vars[name] = value;
-            }
             for (const auto& [name, value] : ordered)
                 key += "|" + name + "=" + value;
         }
@@ -287,8 +294,14 @@ namespace perlin::ui {
             return it->second.get();
         if (failed.contains(key))
             return nullptr;
-        if (trees.size() > 64)
+        if (trees.size() > 64) {
+            evalCache.Reset();
             trees.clear();
+        }
+        Vars vars = EngineRootVariables();
+        if (rootVars)
+            for (const auto& [name, value] : *rootVars)
+                vars[name] = value;
         BuildReport report;
         auto built = BuildTree(library, reference, vars, report, true);
         if (!built) {
@@ -330,11 +343,14 @@ namespace perlin::ui {
         using Clock = std::chrono::steady_clock;
         static const auto start = Clock::now();
         anim.now = std::chrono::duration<double>(Clock::now() - start).count();
-        const auto root =
-            EvaluateTree(*tree, data, services, static_cast<float>(guiW), static_cast<float>(guiH));
+        services.scrollOffset = scroll;
+        services.contentGeneration = Generation() ^
+                                     (static_cast<uint64_t>(UiAssets::Instance().Generation()) << 40) ^
+                                     ((uint64_t(McFont::Instance().Version()) + TenFont::Revision()) << 8);
+        const LNode* root = EvaluateTree(*tree, data, services, evalCache, static_cast<float>(guiW),
+                                         static_cast<float>(guiH));
         if (!root)
             return false;
-        emitter.SetScroll(scroll);
         dollW = 0;
         if (std::getenv("PERLIN_TEST_TREE"))
             std::printf("[build] t=%.2f animating=%d rootAlpha=%.2f kids=%zu\n", anim.now,

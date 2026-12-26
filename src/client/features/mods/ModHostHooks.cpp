@@ -1,10 +1,10 @@
 #include "client/features/mods/ModViews.hpp"
-#include "client/features/mods/ModsInternal.hpp"
-#include "network/NetherNet.hpp"
+#include "network/nethernet/NetherNet.hpp"
+#include "client/systems/bindings/Keys.hpp"
 #include "client/features/mods/ModHost.hpp"
+#include "client/features/mods/ModTiming.hpp"
 
 #include "client/systems/mods/ModManager.hpp"
-#include "client/systems/resources/SkinLoader.hpp"
 #include "client/systems/resources/TextureLoader.hpp"
 #include "client/ui/HudRenderers.hpp"
 #include "client/ui/ItemTooltip.hpp"
@@ -12,26 +12,26 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
-#include <thread>
+#include <set>
+#include <string_view>
 
 namespace perlin {
     namespace {
-        using Clock = std::chrono::steady_clock;
         namespace fs = std::filesystem;
-
-        Clock::time_point After(int32_t ticks) {
-            return Clock::now() + std::chrono::milliseconds(std::clamp(ticks, 1, 200) * 50);
-        }
 
         constexpr size_t kMaxMeshVertices = 60000;
         constexpr size_t kMaxEntityRules = 512;
         constexpr size_t kMaxAttachedMeshes = 128;
 
         constexpr const char* kHudRenderers[] = {
-            "heart_renderer",       "armor_renderer",        "hunger_renderer", "bubbles_renderer",
-            "hotbar_renderer",      "progress_bar_renderer", "debug_renderer",  "chat_renderer",
-            "mob_effects_renderer", "locator_bar",           "fire_renderer",   "subtitle_renderer",
-            "cursor_renderer"};
+            "heart_renderer",       "armor_renderer",
+            "hunger_renderer",      "bubbles_renderer",
+            "hotbar_renderer",      "progress_bar_renderer",
+            "debug_renderer",       "chat_renderer",
+            "mob_effects_renderer", "locator_bar",
+            "fire_renderer",        "subtitle_renderer",
+            "cursor_renderer",      "hotbar_selection_renderer",
+        };
 
         std::string ItemKey(const ui::HudItem& i) {
             return i.name + "|" + std::to_string(i.aux) + "|" + std::to_string(i.count) + "|" + i.customName;
@@ -44,19 +44,31 @@ namespace perlin {
         using abi::Status;
         using mods::CallContext;
 
-        ui::SetHudElementFilter([this](std::string_view renderer, float& dx, float& dy) {
-            std::lock_guard lock(modHooks.mutex);
-            for (const auto& [plugin, elements] : modHooks.hud)
-                for (const auto& [element, state] : elements) {
-                    if (renderer != kHudRenderers[static_cast<int>(element)])
-                        continue;
-                    if (!state.visible)
-                        return false;
-                    dx += state.dx;
-                    dy += state.dy;
-                }
-            return true;
-        });
+        ui::SetHudElementFilter(
+            [this](std::string_view renderer, float& dx, float& dy, float& scale, float& alpha) {
+                std::lock_guard lock(modHooks.mutex);
+                for (const auto& [plugin, elements] : modHooks.hud)
+                    for (const auto& [element, state] : elements) {
+                        if (renderer != kHudRenderers[static_cast<int>(element)])
+                            continue;
+                        if (!state.visible)
+                            return false;
+                        dx += state.dx;
+                        dy += state.dy;
+                    }
+                for (const auto& [plugin, transforms] : modHooks.hudTransforms)
+                    for (const auto& [element, t] : transforms) {
+                        if (renderer != kHudRenderers[static_cast<int>(element)])
+                            continue;
+                        if (!t.visible)
+                            return false;
+                        dx += t.dx;
+                        dy += t.dy;
+                        scale *= t.scale;
+                        alpha *= t.alpha;
+                    }
+                return true;
+            });
 
         ui::SetTooltipExtender([this](const ui::HudItem& item) {
             static std::string lastKey;
@@ -103,6 +115,69 @@ namespace perlin {
             return Status::Ok;
         });
 
+        scope.Handle<Op::HudLayoutGet>([this](CallContext&) {
+            // The HUD of the client has no safe area, so its corner stays at zero.
+            abi::HudLayout out;
+            out.guiWidth = static_cast<float>(modGuiW);
+            out.guiHeight = static_cast<float>(modGuiH);
+            out.safeX = out.safeY = 0;
+            for (size_t i = 0; i < std::size(kHudRenderers); ++i) {
+                const auto rect = ui::HudElementRect(kHudRenderers[i]);
+                out.anchors.push_back({.element = static_cast<abi::HudElement>(i),
+                                       .visible = rect.valid,
+                                       .x = rect.x,
+                                       .y = rect.y,
+                                       .width = rect.w,
+                                       .height = rect.h});
+            }
+            return out;
+        });
+        scope.Register(Op::HudElementTransform, [this](CallContext& ctx, abi::Reader& r, abi::Writer&) {
+            abi::HudTransform t = r.read<abi::HudTransform>();
+            const int index = static_cast<int>(t.element);
+            if (!r.Ok() || index < 0 || index >= static_cast<int>(std::size(kHudRenderers)) ||
+                !std::isfinite(t.dx) || !std::isfinite(t.dy) || !std::isfinite(t.scale) ||
+                !std::isfinite(t.alpha))
+                return Status::BadArguments;
+            t.scale = std::clamp(t.scale, 0.1f, 4.0f);
+            t.alpha = std::clamp(t.alpha, 0.0f, 1.0f);
+            {
+                std::lock_guard lock(modHooks.mutex);
+                auto& mine = modHooks.hudTransforms[ctx.plugin];
+                if (t.visible && t.dx == 0.0f && t.dy == 0.0f && t.scale == 1.0f && t.alpha == 1.0f)
+                    mine.erase(t.element);
+                else
+                    mine[t.element] = t;
+            }
+            ui::BumpHudFilter();
+            return Status::Ok;
+        });
+
+        scope.Register(Op::HotbarSelectionOverride, [this](CallContext&, abi::Reader& r, abi::Writer&) {
+            abi::HotbarSelectionData d = r.read<abi::HotbarSelectionData>();
+            if (!r.Ok() || !std::isfinite(d.slotPos) || !std::isfinite(d.dx) || !std::isfinite(d.dy) ||
+                !std::isfinite(d.scale) || !std::isfinite(d.alpha))
+                return Status::BadArguments;
+            d.slotPos = d.slotPos < 0.0f ? -1.0f : std::clamp(d.slotPos, 0.0f, 8.0f);
+            d.scale = std::clamp(d.scale, 0.1f, 4.0f);
+            d.alpha = std::clamp(d.alpha, 0.0f, 1.0f);
+            std::lock_guard lock(modHooks.mutex);
+            modHooks.hotbarSelection = {mods::OverrideExpiry(d.ticks), d};
+            return Status::Ok;
+        });
+
+#if PERLIN_API_REVISION >= 15
+        scope.Register(Op::DiscordPresenceSet, [this](CallContext&, abi::Reader& r, abi::Writer&) {
+            const abi::DiscordPresenceData d = r.read<abi::DiscordPresenceData>();
+            if (!r.Ok() || d.appId.size() > 64 || d.details.size() > 128 || d.state.size() > 128 ||
+                d.largeImage.size() > 128 || d.largeText.size() > 128)
+                return Status::BadArguments;
+            std::lock_guard lock(modHooks.mutex);
+            modHooks.discordPresence = {d.enabled ? mods::OverrideExpiry(d.ticks) : Clock::time_point{}, d};
+            return Status::Ok;
+        });
+#endif
+
         scope.Register(Op::DebugLines, [this](CallContext& ctx, abi::Reader& r, abi::Writer&) {
             abi::DebugLinesData d = r.read<abi::DebugLinesData>();
             if (!r.Ok() || d.left.size() + d.right.size() > 64)
@@ -126,7 +201,7 @@ namespace perlin {
             if (!r.Ok() || !std::isfinite(f.start) || !std::isfinite(f.end))
                 return Status::BadArguments;
             std::lock_guard lock(modHooks.mutex);
-            modHooks.fog = {After(f.ticks), f};
+            modHooks.fog = {mods::OverrideExpiry(f.ticks), f};
             return Status::Ok;
         });
 
@@ -136,7 +211,31 @@ namespace perlin {
                 return Status::BadArguments;
             t.vignette = std::clamp(t.vignette, 0.0f, 1.0f);
             std::lock_guard lock(modHooks.mutex);
-            modHooks.tint = {After(t.ticks), t};
+            modHooks.tint = {mods::OverrideExpiry(t.ticks), t};
+            return Status::Ok;
+        });
+
+        scope.Register(Op::ItemPhysicsOverride, [this](CallContext&, abi::Reader& r, abi::Writer&) {
+            abi::ItemPhysicsData d = r.read<abi::ItemPhysicsData>();
+            if (!r.Ok() || !std::isfinite(d.spinSpeed) || !std::isfinite(d.motionInfluence) ||
+                !std::isfinite(d.airDrag) || !std::isfinite(d.wobble) || !std::isfinite(d.yOffset))
+                return Status::BadArguments;
+            d.spinSpeed = std::clamp(d.spinSpeed, 0.0f, 15.0f);
+            d.motionInfluence = std::clamp(d.motionInfluence, 0.0f, 3.0f);
+            d.airDrag = std::clamp(d.airDrag, 0.0f, 12.0f);
+            d.wobble = std::clamp(d.wobble, 0.0f, 1.0f);
+            d.yOffset = std::clamp(d.yOffset, -0.5f, 0.5f);
+            std::lock_guard lock(modHooks.mutex);
+            modHooks.itemPhysics = {mods::OverrideExpiry(d.ticks), d};
+            return Status::Ok;
+        });
+
+        scope.Register(Op::HurtColorOverride, [this](CallContext&, abi::Reader& r, abi::Writer&) {
+            const abi::HurtColorData d = r.read<abi::HurtColorData>();
+            if (!r.Ok())
+                return Status::BadArguments;
+            std::lock_guard lock(modHooks.mutex);
+            modHooks.hurtColor = {mods::OverrideExpiry(d.ticks), d};
             return Status::Ok;
         });
 
@@ -157,7 +256,7 @@ namespace perlin {
             auto& mine = modHooks.entities[ctx.plugin];
             if (!mine.contains(key) && mine.size() >= kMaxEntityRules)
                 return Status::Failed;
-            mine[key] = {After(o.ticks), std::move(o)};
+            mine[key] = {mods::OverrideExpiry(o.ticks), std::move(o)};
             return Status::Ok;
         });
 
@@ -169,8 +268,9 @@ namespace perlin {
             for (const abi::MeshVertex& v : m.triangles)
                 if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
                     return Status::BadArguments;
+            const std::string key = ctx.plugin + "/" + m.id;
             std::lock_guard lock(modHooks.mutex);
-            modHooks.meshes[ctx.plugin + "/" + m.id] = {After(m.ticks), std::move(m)};
+            modHooks.meshes[key] = {mods::OverrideExpiry(m.ticks), std::move(m)};
             return Status::Ok;
         });
 
@@ -189,7 +289,7 @@ namespace perlin {
                 return Status::BadArguments;
             d.timeOfDay = std::clamp(d.timeOfDay, 0, 23999);
             std::lock_guard lock(modHooks.mutex);
-            modHooks.time = {d.enabled ? After(d.ticks) : Clock::time_point{}, d};
+            modHooks.time = {d.enabled ? mods::OverrideExpiry(d.ticks) : Clock::time_point{}, d};
             return Status::Ok;
         });
 
@@ -200,7 +300,7 @@ namespace perlin {
             d.rain = std::clamp(d.rain, 0.0f, 1.0f);
             d.thunder = std::clamp(d.thunder, 0.0f, 1.0f);
             std::lock_guard lock(modHooks.mutex);
-            modHooks.weather = {d.enabled ? After(d.ticks) : Clock::time_point{}, d};
+            modHooks.weather = {d.enabled ? mods::OverrideExpiry(d.ticks) : Clock::time_point{}, d};
             return Status::Ok;
         });
 
@@ -209,7 +309,7 @@ namespace perlin {
             if (!r.Ok())
                 return Status::BadArguments;
             std::lock_guard lock(modHooks.mutex);
-            modHooks.outline = {After(d.ticks), d};
+            modHooks.outline = {mods::OverrideExpiry(d.ticks), d};
             return Status::Ok;
         });
 
@@ -231,7 +331,7 @@ namespace perlin {
                              &d.itemY, &d.itemZ, &d.itemRotX, &d.itemRotY, &d.itemRotZ})
                 *v = std::clamp(*v, -360.0f, 360.0f);
             std::lock_guard lock(modHooks.mutex);
-            modHooks.viewModel = {After(d.ticks), d};
+            modHooks.viewModel = {mods::OverrideExpiry(d.ticks), d};
             return Status::Ok;
         });
 
@@ -248,7 +348,7 @@ namespace perlin {
             if (!modHooks.attachedMeshes.contains(key) &&
                 modHooks.attachedMeshes.size() >= kMaxAttachedMeshes)
                 return Status::Failed;
-            modHooks.attachedMeshes[key] = {After(m.ticks), std::move(m)};
+            modHooks.attachedMeshes[key] = {mods::OverrideExpiry(m.ticks), std::move(m)};
             return Status::Ok;
         });
 
@@ -294,7 +394,6 @@ namespace perlin {
             return Status::Ok;
         });
 
-#if PERLIN_API_REVISION >= 8
         scope.Handle<Op::CustomScreenGet>([this](CallContext& ctx) {
             std::lock_guard lock(modHooks.mutex);
             abi::CustomScreenState out;
@@ -336,7 +435,6 @@ namespace perlin {
                 modHooks.buttons.swap(next);
                 return Status::Ok;
             });
-#endif
         scope.Register(Op::ScreenButtonAdd, [this](CallContext& ctx, abi::Reader& r, abi::Writer&) {
             abi::ScreenButtonDef def = r.read<abi::ScreenButtonDef>();
             if (!r.Ok() || def.id.empty() || def.id.size() > 64 || def.label.size() > 128 || def.width <= 0 ||
@@ -462,11 +560,10 @@ namespace perlin {
                 std::string error;
                 NetherNetServerInfo info;
                 const bool https = q.host != "localhost" && q.host != "127.0.0.1" && q.host != "::1";
-                SignalingRoute route{q.port, static_cast<uint16_t>(https && q.port == 19132 ? 443 : 0),
-                                     https};
+                const SignalingRoute route = https ? AnyScheme(q.port) : SignalingRoute{q.port, 0, false};
                 abi::EventServerPing e;
                 e.id = id;
-                e.ok = NetherNet::Probe(q.host, route, info, error, 3);
+                e.ok = NetherNet::Ping(q.host, route, info, error, 3);
                 e.latencyMs = std::chrono::duration<float, std::milli>(Clock::now() - start).count();
                 if (e.ok) {
                     e.motd = info.name;
@@ -545,6 +642,7 @@ namespace perlin {
         {
             std::lock_guard lock(modHooks.mutex);
             hudChanged = modHooks.hud.erase(plugin) > 0;
+            hudChanged |= modHooks.hudTransforms.erase(plugin) > 0;
             modHooks.debug.erase(plugin);
             modHooks.entities.erase(plugin);
             std::erase_if(modHooks.meshes, [&](const auto& m) {

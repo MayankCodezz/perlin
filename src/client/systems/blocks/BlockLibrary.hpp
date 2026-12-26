@@ -14,6 +14,7 @@
 #include <unordered_set>
 #include <vector>
 #include "client/systems/blocks/BlockGeometry.hpp"
+#include "client/systems/blocks/RayMaterials.hpp"
 #include "client/systems/blocks/BlockTextureReadCache.hpp"
 #include "client/systems/blocks/BlockModels.hpp"
 #include "client/systems/resources/ServerBlocks.hpp"
@@ -27,6 +28,7 @@ namespace perlin {
         std::vector<int> varTop, varSide, varBottom;
         int sideTile[4] = {0, 0, 0, 0};
         float overlayFrac = 0;
+        float ambientOcclusionExponent = 1.0f;
         int overlayTile = 0;
         float tintR = 1, tintG = 1, tintB = 1;
         bool tintTop = false;
@@ -40,6 +42,8 @@ namespace perlin {
         Shape shape = Shape::Cube;
         bool cutout = false;
         std::string texTop, texSide, texBottom;
+        // The faces of a block shown as a cube in the hand: down, up, north, south, west, east.
+        std::array<int, 6> carriedFaces{};
     };
 
     class AppearanceBuilder;
@@ -137,6 +141,9 @@ namespace perlin {
         const std::vector<uint8_t>& AtlasPixels() const {
             return atlas;
         }
+        const raymaterials::Atlas& RayMaterials() const {
+            return rayMaterials;
+        }
         int TilesLoaded() const {
             return nextTile;
         }
@@ -153,6 +160,10 @@ namespace perlin {
         TileAlpha AlphaOf(int tile) const;
         float SaturationOf(int tile) const;
         std::string TilePathOf(int tile) const;
+        // Both maps grow until Reset, which also changes CacheIdentity.
+        size_t TileFlagSources() const {
+            return tileByPng.size() + tileByFlipbook.size();
+        }
         std::vector<uint8_t> FoliageFlags() const;
         static constexpr auto kAnimationTick = std::chrono::milliseconds(50);
         void PollAnimation(uint64_t tick, const std::function<void(int tile, const uint8_t* rgba)>& emit);
@@ -202,14 +213,19 @@ namespace perlin {
         std::unordered_set<int> overlayMaskTiles;
         std::unordered_map<int, std::string> pathByTile;
         struct Flipbook {
-            std::string atlasTile;
+            std::string atlasTile, path;
             std::vector<int> order;
             int ticksPerFrame = 1;
             bool blendFrames = true;
         };
+        static Flipbook ParseFlipbook(const json::View& definition);
+        int FetchCustomAnimation(const std::string& atlasTile, const std::string& path,
+                                 const std::string& root);
         int FetchTile(const std::string& pngRelPath, const std::string& vanillaRpRoot,
                       const Flipbook* flipbook);
-        int StoreTile(const std::string& path, const Texture& source, const Flipbook* flipbook);
+        raymaterials::Atlas rayMaterials;
+        int StoreTile(const std::string& path, const Texture& source, const Flipbook* flipbook,
+                      const raymaterials::Maps* maps = nullptr);
         struct AnimSrc {
             std::vector<uint8_t> pixels;
             std::vector<int> order;
@@ -250,13 +266,19 @@ namespace perlin {
                               const std::string& vanillaRpRoot);
         const BlockAppearance* FindVanillaBaseFor(const std::string& blockName) const;
         void StoreAppearance(const std::string& blockName, BlockAppearance appearance);
+        void StoreCustomAppearance(const std::string& blockName, BlockAppearance appearance);
         void AddCustomAppearance(const CustomBlockDef& def, const std::string& vanillaRpRoot);
         BlockTextureReadCache serverTextureReads;
+        BlockTextureDirectoryIndex serverTextureIndex;
+        std::vector<std::string> texturePackDirs;
+        uint32_t texturePackGeneration = 0;
+        bool texturePackDirsValid = false;
         BlockTextureReadCache localTextureReads;
         struct CustomContext {
             std::string key;
             std::unordered_map<std::string, std::string> pathByKey, vanillaPathByKey, stems;
             std::unordered_map<std::string, std::map<std::string, std::string>> legacyFaces;
+            std::unordered_map<std::string, Flipbook> flipbooks;
         } customCtx;
         mutable std::shared_mutex alphaMutex;
     };

@@ -1,9 +1,9 @@
 #pragma once
-namespace perlin {
-    class GameSession;
-}
+#include "protocol/Types.hpp"
 
 namespace perlin::bedrock {
+    class GameSession;
+
     class Handlers {
     public:
         static void Bind(GameSession& game);
@@ -14,6 +14,7 @@ namespace perlin::bedrock {
         static void BindLocalPlayer(GameSession& game);
         static void BindEntityLifecycle(GameSession& game);
         static void BindEntityState(GameSession& game);
+        static void ApplyEntityLink(GameSession& game, const proto::Link& link);
         static void BindPlayerRule(GameSession& game);
         static void BindServerUi(GameSession& game);
         static void BindWorldExtra(GameSession& game);

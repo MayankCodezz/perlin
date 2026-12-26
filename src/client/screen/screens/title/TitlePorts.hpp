@@ -72,7 +72,12 @@ namespace perlin::screen {
         virtual std::vector<std::string> ServerPackDirectories() = 0;
         virtual std::string BuildLabel() = 0;
         virtual UpdateInfo UpdateStatus() = 0;
+        virtual bool InstallPending() = 0;
         virtual bool ActOnUpdate() = 0;
+        // True once, when the developers answered a report of the player.
+        virtual bool TakeReportNews() {
+            return false;
+        }
         virtual void Quit() = 0;
     };
 }

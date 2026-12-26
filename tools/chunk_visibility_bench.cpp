@@ -3,7 +3,7 @@
 #define VISIBILITY_CANDIDATE 1
 #endif
 
-#include "client/systems/renderer/gpu/ChunkMeshStore.hpp"
+#include "client/systems/renderer/gpu/terrain/ChunkMeshStore.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <chrono>
@@ -17,6 +17,8 @@ namespace perlin::gpu {
         static size_t Capacity(const ChunkMeshStore& store) {
             size_t bytes = 0;
 #if VISIBILITY_CANDIDATE
+            bytes +=
+                (store.candidates.capacity() + store.blended.capacity()) * sizeof(ChunkMeshStore::Candidate);
             for (const auto& selection : store.selections) {
                 bytes += selection.visible.capacity() * sizeof(ChunkMeshStore::Visible);
                 bytes += selection.sections.capacity() * sizeof(const ChunkMeshStore::Section*);

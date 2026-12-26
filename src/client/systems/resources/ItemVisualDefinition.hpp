@@ -8,11 +8,35 @@
 #include <vector>
 
 namespace perlin::itemvisual {
+    inline std::string BlockAppearanceKey(std::string_view key) {
+        const auto id = key.substr(0, key.find_first_of(";@!#"));
+        if (id == "minecraft:grass" || id == "grass")
+            return "minecraft:grass_block";
+        return id.contains(':') ? std::string(id) : "minecraft:" + std::string(id);
+    }
+
+    // Whether an item or icon key names a server's own content.
+    constexpr bool FromServer(std::string_view key) {
+        const auto id = key.substr(0, key.find_first_of(";@!#"));
+        return id.contains(':') && !id.starts_with("minecraft:");
+    }
+
+    // A fallback drawn before the terrain atlas loads must expire in both the HUD and hand caches.
+    constexpr bool RetryGenericIcon(std::string_view id, bool blocksReady) {
+        return !blocksReady || FromServer(id);
+    }
+
+    inline int PositiveLimit(const json::Value* component, const char* field, int maximum) {
+        const auto* value = component && component->IsObject() ? component->Find(field) : component;
+        const double n = value ? value->NumberOr(0) : 0;
+        return n >= 1 && n <= maximum && n == static_cast<int>(n) ? static_cast<int>(n) : 0;
+    }
+
     inline std::string IconKey(const json::Value* icon, int depth = 0) {
         if (!icon || depth > 5)
             return {};
         if (icon->IsString())
-            return icon->string;
+            return icon->StringOrEmpty();
         if (!icon->IsObject())
             return {};
         for (const char* key : {"textures", "default", "texture", "value", "path"}) {
@@ -31,12 +55,12 @@ namespace perlin::itemvisual {
             return {};
         std::string result;
         if (block->IsString())
-            result = block->string;
+            result = block->StringOrEmpty();
         else if (block->IsObject()) {
             for (const char* key : {"name", "identifier"}) {
                 const auto* value = block->Find(key);
-                if (value && value->IsString() && !value->string.empty()) {
-                    result = value->string;
+                if (value && value->IsString() && !value->StringOrEmpty().empty()) {
+                    result = value->StringOrEmpty();
                     break;
                 }
             }

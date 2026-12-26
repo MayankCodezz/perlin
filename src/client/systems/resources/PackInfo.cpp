@@ -23,6 +23,15 @@ namespace perlin {
 
     namespace {
 
+        constexpr const char* kPackMarkers[] = {"manifest.json", "pack.mcmeta", "pack.json"};
+
+        bool HasPackMarker(const fs::path& path) {
+            return std::ranges::any_of(kPackMarkers, [&](const char* marker) {
+                std::error_code ec;
+                return fs::is_regular_file(fs::symlink_status(path / marker, ec)) && !ec;
+            });
+        }
+
         void StripBom(std::string& text) {
             if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
                 static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF)
@@ -90,11 +99,11 @@ namespace perlin {
                 {"dark_gray", '8'}, {"blue", '9'},         {"green", 'a'},      {"aqua", 'b'},
                 {"red", 'c'},       {"light_purple", 'd'}, {"yellow", 'e'},     {"white", 'f'}};
             if (node.IsString()) {
-                out += node.string;
+                out += node.StringOrEmpty();
                 return;
             }
             if (node.IsArray()) {
-                for (const json::Value& item : node.array)
+                for (const json::Value& item : node.ArrayOrEmpty())
                     Flatten(item, out, inheritedCode);
                 return;
             }
@@ -108,8 +117,7 @@ namespace perlin {
             std::string styles;
             for (const auto& [key, letter] :
                  {std::pair<const char*, char>{"bold", 'l'}, {"italic", 'o'}, {"obfuscated", 'k'}})
-                if (const json::Value* flag = node.Find(key);
-                    flag && flag->type == json::Value::Type::Bool && flag->boolean)
+                if (const json::Value* flag = node.Find(key); flag && flag->IsBool() && flag->BoolOr())
                     styles += std::string("\xC2\xA7") + letter;
             const bool formatted = !code.empty() || !styles.empty();
             if (formatted)
@@ -120,6 +128,26 @@ namespace perlin {
                 Flatten(*extra, out, code);
             if (formatted)
                 out += "\xC2\xA7r";
+        }
+
+        void ShrinkIcon(Texture& icon) {
+            if (icon.width <= 64 && icon.height <= 64)
+                return;
+            const auto& src = icon;
+            Texture dst;
+            const float scale = 64.0f / std::max(src.width, src.height);
+            dst.width = std::max(1, static_cast<int>(src.width * scale));
+            dst.height = std::max(1, static_cast<int>(src.height * scale));
+            dst.pixels.resize(static_cast<size_t>(dst.width) * dst.height * 4);
+            for (int y = 0; y < dst.height; ++y)
+                for (int x = 0; x < dst.width; ++x) {
+                    const size_t from = (static_cast<size_t>(y * src.height / dst.height) * src.width +
+                                         x * src.width / dst.width) *
+                                        4;
+                    std::copy_n(src.pixels.data() + from, 4,
+                                dst.pixels.data() + (static_cast<size_t>(y) * dst.width + x) * 4);
+                }
+            icon = std::move(dst);
         }
 
         std::string TrimExt(std::string name) {
@@ -139,13 +167,12 @@ namespace perlin {
             src.folder = p;
             // Packs can have a single wrapper folder. Never follow a marker
             // containing an absolute path from another machine or a stale mount.
-            if (!fs::is_regular_file(p / "manifest.json", ec)) {
-                ec.clear();
+            if (!HasPackMarker(p)) {
                 fs::path found;
                 for (fs::directory_iterator i(p, ec), end; !ec && i != end; i.increment(ec)) {
                     std::error_code childEc;
                     if (fs::is_directory(i->symlink_status(childEc)) && !childEc &&
-                        fs::is_regular_file(i->path() / "manifest.json", childEc) && !childEc) {
+                        HasPackMarker(i->path())) {
                         if (!found.empty()) {
                             found.clear();
                             break;
@@ -163,14 +190,13 @@ namespace perlin {
             src.open = true;
             const mz_uint count = mz_zip_reader_get_num_files(&src.archive);
             size_t bestDepth = std::string::npos;
+            std::string file;
             for (mz_uint i = 0; i < count; i++) {
-                mz_zip_archive_file_stat st;
-                if (!mz_zip_reader_file_stat(&src.archive, i, &st))
+                if (!ZipFileName(src.archive, i, file))
                     continue;
-                std::string file = st.m_filename;
                 std::replace(file.begin(), file.end(), '\\', '/');
                 const std::string lower = str::Lower(file);
-                for (const char* marker : {"manifest.json", "pack.mcmeta", "pack.json"}) {
+                for (const char* marker : kPackMarkers) {
                     const std::string m = marker;
                     if (lower.size() < m.size() || lower.compare(lower.size() - m.size(), m.size(), m) != 0)
                         continue;
@@ -191,6 +217,7 @@ namespace perlin {
             if (json::Value::Parse(text, json, error))
                 if (const json::Value* header = json.Find("header"); header && header->IsObject()) {
                     meta.hasManifest = true;
+                    meta.options = ReadPackOptions(json, rawName);
                     if (const json::Value* u = header->Find("uuid"))
                         meta.uuid = u->StringOr("");
                     if (const json::Value* n = header->Find("name"))
@@ -199,9 +226,9 @@ namespace perlin {
                         meta.description = d->StringOr("");
                     if (const json::Value* v = header->Find("version")) {
                         if (v->IsString())
-                            meta.version = v->string;
+                            meta.version = v->StringOrEmpty();
                         else if (v->IsArray()) {
-                            for (const auto& part : v->array) {
+                            for (const auto& part : v->ArrayOrEmpty()) {
                                 const double value = part.NumberOr(-1);
                                 if (!std::isfinite(value) || value < 0 || value > 2147483647 ||
                                     std::floor(value) != value) {
@@ -234,6 +261,14 @@ namespace perlin {
         // Resolve manifest translation keys in the pack itself, not the active
         // global language table (another pack may use the same keys).
         if (meta.hasManifest) {
+            std::vector<std::string*> texts = {&meta.name, &meta.description};
+            for (PackSetting& setting : meta.options.settings) {
+                texts.push_back(&setting.text);
+                for (PackSetting::Option& option : setting.options)
+                    texts.push_back(&option.text);
+            }
+            for (Subpack& subpack : meta.options.subpacks)
+                texts.push_back(&subpack.name);
             const auto resolve = [&](const std::string& lang) {
                 if (lang.empty() || lang.find_first_not_of(
                                         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
@@ -253,10 +288,9 @@ namespace perlin {
                     auto value = line.substr(eq + 1);
                     if (const auto comment = value.find("\t#"); comment != std::string::npos)
                         value.resize(comment);
-                    if (key == meta.name && !value.empty())
-                        meta.name = value;
-                    if (key == meta.description && !value.empty())
-                        meta.description = value;
+                    for (std::string* text : texts)
+                        if (key == *text && !value.empty())
+                            *text = value;
                 }
             };
             resolve(language);
@@ -269,7 +303,7 @@ namespace perlin {
             meta.name = programmerart::kName;
             meta.description = programmerart::kDescription;
         }
-        for (const char* icon : {"pack_icon.png", "pack.png", "icon.png"}) {
+        for (const char* icon : {"pack_icon.png", "pack.png", "icon.png", "pack_icon.jpg", "pack.jpg"}) {
             std::string bytes;
             int w = 0, h = 0, channels = 0;
             if (src.Read(icon, bytes, 8 * 1024 * 1024, false) &&
@@ -278,6 +312,7 @@ namespace perlin {
                 w > 0 && h > 0 && w <= 2048 && h <= 2048 &&
                 LoadTextureMemory(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(),
                                   meta.icon)) {
+                ShrinkIcon(meta.icon);
                 meta.hasIcon = true;
                 break;
             }

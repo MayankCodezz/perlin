@@ -37,6 +37,12 @@ if(NOT TARGET perlin_glslang)
         set(SPIRV_TOOLS_BUILD_STATIC ON CACHE BOOL "" FORCE)
         set(SPIRV_BUILD_FUZZER OFF CACHE BOOL "" FORCE)
         set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
+        # Perlin owns the process allocator. On Windows, also prevent SPIRV-Tools
+        # from introducing its own unpatched mimalloc when PERLIN_MIMALLOC=OFF.
+        if(WIN32 OR TARGET mimalloc-static)
+            set(SPIRV_TOOLS_USE_MIMALLOC OFF CACHE BOOL "Perlin owns mimalloc" FORCE)
+            set(SPIRV_TOOLS_USE_MIMALLOC_IN_STATIC_BUILD OFF CACHE BOOL "Perlin owns mimalloc" FORCE)
+        endif()
         set(SPIRV_HEADER_DIR "${SPIRV-Headers_SOURCE_DIR}" CACHE PATH "" FORCE)
         set(SPIRV-Headers_SOURCE_DIR "${SPIRV-Headers_SOURCE_DIR}")
         add_subdirectory("${SPIRV-Tools_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/spirv-tools" EXCLUDE_FROM_ALL SYSTEM)

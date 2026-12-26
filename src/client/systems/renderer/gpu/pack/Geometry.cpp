@@ -1,8 +1,10 @@
-#include "client/systems/renderer/gpu/FeedbackPoolPlan.hpp"
-#include "client/systems/renderer/gpu/PackTargetPolicy.hpp"
-#include "client/systems/renderer/gpu/PackFrameWork.hpp"
-#include "client/systems/renderer/gpu/PackEntityPolicy.hpp"
-#include "client/systems/renderer/gpu/JavaPack.hpp"
+#include "client/systems/renderer/gpu/pack/PackVisibilityPolicy.hpp"
+#include "client/systems/renderer/gpu/pack/FeedbackPoolPlan.hpp"
+#include "client/systems/renderer/gpu/pack/PackAttachmentRouting.hpp"
+#include "client/systems/renderer/gpu/pack/PackTargetPolicy.hpp"
+#include "client/systems/renderer/gpu/pack/PackFrameWork.hpp"
+#include "client/systems/renderer/gpu/pack/PackEntityPolicy.hpp"
+#include "client/systems/renderer/gpu/pack/JavaPack.hpp"
 #include "client/systems/javashaders/Biomes.hpp"
 #include "util/Log.hpp"
 
@@ -11,10 +13,10 @@
 #include "client/systems/javashaders/PackSource.hpp"
 #include "client/systems/javashaders/PackTextureUtil.hpp"
 #include "client/systems/javashaders/ShaderUsage.hpp"
-#include "client/systems/renderer/gpu/JavaProgramCache.hpp"
+#include "client/systems/renderer/gpu/pack/JavaProgramCache.hpp"
 #include "client/systems/javashaders/GlslTokens.hpp"
-#include "client/systems/renderer/gpu/PackConvert.hpp"
-#include "client/systems/renderer/gpu/PackSkyMesh.hpp"
+#include "client/systems/renderer/gpu/pack/PackConvert.hpp"
+#include "client/systems/renderer/gpu/pack/PackSkyMesh.hpp"
 #include "util/ThreadPool.hpp"
 #include "util/FileIo.hpp"
 
@@ -51,7 +53,8 @@ namespace perlin::gpu {
 
     }
     void JavaPack::BuildFrame(const FrameParams& params, const Output& out) {
-        (void)out;
+        if (!passPipelinesRequested)
+            RequestPassPipelines(out);
         const std::string dimension = instance ? std::string(instance->DimensionToken()) : std::string();
         jshader::FrameTracker::Scene scene;
         scene.nether = dimension == "world-1";
@@ -62,6 +65,7 @@ namespace perlin::gpu {
         scene.viewWidth = static_cast<int>(width);
         scene.viewHeight = static_cast<int>(height);
         tracker.Update(params, config, scene, frameState);
+        frameState.frameCounter = static_cast<int>(completedFrames & 0x7fffffffu);
         frameState.dynamicCount = params.dynMode ? std::clamp(params.dynCount, 0, 8) : 0;
         std::memcpy(frameState.dynamicLights, params.dynLights, sizeof(frameState.dynamicLights));
 
@@ -83,6 +87,7 @@ namespace perlin::gpu {
             std::memcpy(frameState.shadowProjection, shadowProjection, sizeof(shadowProjection));
         }
         custom.Evaluate(frameState, table);
+        BuildQueuedVertices(params.frameWorkers);
     }
 
     jshader::PackDrawState JavaPack::TerrainDraw() const {
@@ -105,41 +110,51 @@ namespace perlin::gpu {
     }
 
     void JavaPack::ClearGeometry() {
+        terrainCull = nullptr;
         layerIndirect = {};
         shadowIndirect = {};
+        shadowRunCache.reset();
         for (auto& v : layerRuns)
             v.clear();
         for (auto& v : shadowRuns)
             v.clear();
+        for (auto& v : previousShadowRuns)
+            v.clear();
     }
 
-    void JavaPack::GatherGeometry(float camX, float camY, float camZ) {
+    void JavaPack::GatherGeometry(const GpuChunkCull* cull) {
+        terrainCull = cull;
         layerIndirect = {};
-        // Faces turned away from the camera are left out of the main passes, as the plain renderer's culling
-        // does; the shadow pass looks from the sun and gathers its own runs.
-        static const bool faceCull = !std::getenv("PERLIN_PACK_NO_FACE_CULL");
-        const float camera[3] = {camX, camY, camZ};
+        // Respect the shader's raster culling state after its vertex/geometry
+        // processing. CPU face rejection assumes undeformed vanilla geometry.
         for (int l = 0; l < kRenderLayerCount; l++) {
             const RenderLayer layer = static_cast<RenderLayer>(l);
             const bool ordered = layer == RenderLayer::Translucent || layer == RenderLayer::TranslucentCull;
-            meshes.CollectRuns(layer, ordered, layerRuns[static_cast<size_t>(l)],
-                               faceCull && !ordered ? camera : nullptr);
+            auto& runs = layerRuns[static_cast<size_t>(l)];
+            if (cull && GpuChunkCull::Handles(layer))
+                runs.clear();
+            else
+                meshes.CollectRuns(layer, ordered, runs);
         }
     }
 
     void JavaPack::GatherShadowGeometry(float camX, float camZ) {
+        // Indirect ring allocations are frame-local even when the CPU ranges match.
         shadowIndirect = {};
-        for (auto& v : shadowRuns)
-            v.clear();
-        shadowCulled = shadowKeptChunks = 0;
-        if (shadowReuse || !config.shadowEnabled || !config.shadowTerrain)
-            return;
         const bool partial = shadowPartial && shadowCacheValid && shadowCacheDepth;
+        const bool draw = !shadowReuse && config.shadowEnabled && config.shadowTerrain;
+        const auto epoch = meshes.MeshEpoch();
+        // A reused map does not consume the CPU ranges. Keep them until
+        // the next actual draw and validate them against the current mesh.
+        if (!draw)
+            return;
         const float reach = std::max(8.0f, config.shadowDistance) * 1.5f + 24.0f;
 
         bool haveShadowCull = false;
         std::array<std::array<double, 4>, 4> shadowPlanes{};
-        if (config.shadowCulling != "false" && config.shadowCulling != "reversed" &&
+        // Programmable stages can emit geometry outside the light projection,
+        // including into voxel storage quadrants of the shadow framebuffer.
+        if (!shadowProgrammable && config.shadowCulling != "false" && config.shadowCulling != "reversed" &&
             shadowDrawView[15] != 0.0f && shadowProjection[15] != 0.0f) {
             glm::mat4 proj = ToMat(shadowProjection);
             proj[0] *= 0.9f;
@@ -157,8 +172,10 @@ namespace perlin::gpu {
             haveShadowCull = true;
         }
         const float lightLen = glm::length(tracker.ShadowLightWorld());
-        const bool viewCull = config.shadowCulling == "true" && haveViewFrustum && shadowSkipState == 1 &&
-                              lightLen > 0.5f && !std::getenv("PERLIN_PACK_NO_SHADOW_CULL");
+        static const bool disableShadowCull = std::getenv("PERLIN_PACK_NO_SHADOW_CULL") != nullptr;
+        const bool viewCull = PackViewShadowCull(shadowProgrammable, config.shadowCulling == "true",
+                                                 haveViewFrustum && shadowSkipState == 1) &&
+                              lightLen > 0.5f && !disableShadowCull;
         const float sweepLen = std::clamp(config.shadowFarPlane - config.shadowNearPlane, 64.0f, 512.0f);
         const glm::vec3 sweep =
             viewCull ? -tracker.ShadowLightWorld() / lightLen * sweepLen : glm::vec3(0.0f);
@@ -168,6 +185,30 @@ namespace perlin::gpu {
                 const auto& p = viewFrustum.planes[i];
                 sweptPlaneShift[i] = p[0] * sweep.x + p[1] * sweep.y + p[2] * sweep.z;
             }
+        PackShadowSelection selection{};
+        selection.epoch = epoch;
+        selection.programmable = shadowProgrammable;
+        selection.partial = partial;
+        selection.translucent = config.shadowTranslucent;
+        if (!shadowProgrammable) {
+            selection.camX = camX;
+            selection.camZ = camZ;
+            selection.reach = reach;
+            selection.lightCull = haveShadowCull;
+            selection.lightPlanes = shadowPlanes;
+            selection.viewCull = viewCull;
+            if (viewCull) {
+                selection.cacheSolid = shadowCacheOn;
+                selection.shifts = sweptPlaneShift;
+                std::memcpy(selection.viewPlanes, viewFrustum.planes, sizeof(selection.viewPlanes));
+            }
+        }
+        if (shadowRunCache == selection)
+            return;
+        shadowCulled = shadowKeptChunks = 0;
+        static thread_local decltype(shadowRuns) incoming;
+        for (auto& v : incoming)
+            v.clear();
         const auto castsIntoView = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
             for (size_t i = 0; i < sweptPlaneShift.size(); ++i) {
                 const auto& p = viewFrustum.planes[i];
@@ -187,7 +228,7 @@ namespace perlin::gpu {
                              static_cast<float>(g.size) * 0.5f - camX;
             const float dz = static_cast<float>(g.cz) * static_cast<float>(g.size) +
                              static_cast<float>(g.size) * 0.5f - camZ;
-            if (dx * dx + dz * dz > reach * reach)
+            if (!shadowProgrammable && dx * dx + dz * dz > reach * reach)
                 continue;
 
             if (haveShadowCull) {
@@ -219,36 +260,25 @@ namespace perlin::gpu {
                      (slot != static_cast<size_t>(RenderLayer::Translucent) &&
                       slot != static_cast<size_t>(RenderLayer::TranslucentCull))) &&
                     (!outOfView || (shadowCacheOn && slot == static_cast<size_t>(RenderLayer::Solid))))
-                    shadowRuns[slot].push_back(
+                    incoming[slot].push_back(
                         {static_cast<uint32_t>(g.page), g.iOff[slot], g.layerCount[slot]});
         }
 
-        for (auto& runs : shadowRuns) {
-            std::ranges::sort(runs, [](const ChunkMeshStore::Run& a, const ChunkMeshStore::Run& b) {
-                return a.page != b.page ? a.page < b.page : a.first < b.first;
-            });
-            size_t out = 0;
-            for (size_t i = 0; i < runs.size(); i++) {
-                if (out > 0 && runs[out - 1].page == runs[i].page &&
-                    runs[out - 1].first + runs[out - 1].count == runs[i].first)
-                    runs[out - 1].count += runs[i].count;
-                else
-                    runs[out++] = runs[i];
-            }
-            runs.resize(out);
-        }
+        for (size_t slot = 0; slot < incoming.size(); ++slot)
+            UpdateShadowRuns(incoming[slot], previousShadowRuns[slot], shadowRuns[slot]);
+        shadowRunCache = selection;
     }
 
     conduit::texture_handle JavaPack::FeedbackCopy(conduit::command_list& list, conduit::texture_handle src) {
         const conduit::texture_desc* sd = gpu.Dev().get_desc(src);
         if (!sd)
             return {};
-        const uint32_t w = sd->width, h = sd->height;
+        const uint32_t w = sd->width, h = sd->height, mips = sd->mips;
         const conduit::format format = sd->format;
         const size_t slot = FindFeedbackSlot(
             std::span<const Feedback>(feedback), passSerial,
             [&](const Feedback& f) {
-                return f.width == w && f.height == h && f.format == format;
+                return f.width == w && f.height == h && f.format == format && f.mips == mips;
             },
             [&](const Feedback& f) {
                 return f.source == src;
@@ -257,22 +287,18 @@ namespace perlin::gpu {
             const bool isDepth = format == conduit::format::d32_float;
             auto tex = MakeTexture(
                 w, h, format,
-                (isDepth ? conduit::texture_usage::depth_target : conduit::texture_usage::color_target) |
-                    conduit::texture_usage::sampled | conduit::texture_usage::copy_dst,
-                "pack feedback copy");
+                (isDepth ? conduit::texture_usage::depth_target : conduit::texture_usage{}) |
+                    conduit::texture_usage::sampled | conduit::texture_usage::copy_dst |
+                    conduit::texture_usage::copy_src |
+                    (mips > 1 && !isDepth ? conduit::texture_usage::color_target : conduit::texture_usage{}),
+                "pack feedback copy", mips);
             if (!tex)
                 return {};
-            feedback.push_back({tex, {}, ~0ull, w, h, format});
+            feedback.push_back({tex, {}, ~0ull, w, h, format, mips});
         }
         Feedback& f = feedback[slot];
         if (f.serial != passSerial) {
-            gpu.Transition(list, src, conduit::state::copy_src);
-            gpu.Transition(list, f.tex, conduit::state::copy_dst);
-            conduit::texture_copy c;
-            c.width = w;
-            c.height = h;
-            list.copy_texture(f.tex, src, std::span<const conduit::texture_copy>(&c, 1));
-            gpu.Transition(list, f.tex, conduit::state::shader_read);
+            CopyAttachment(list, src, f.tex);
             f.serial = passSerial;
             f.source = src;
             statCopies++;
@@ -283,51 +309,94 @@ namespace perlin::gpu {
         return f.tex;
     }
 
+    bool JavaPack::SceneAttachments(const Program& program, bool shadow,
+                                    std::vector<conduit::texture_handle>& colors, const char* name) {
+        const bool ok = ResolvePackAttachments(
+            program.attachments, shadow ? 2u : jshader::kMaxColorTex, conduit::max_color_targets,
+            [&](int index) -> conduit::texture_handle {
+                if (shadow)
+                    return shadowColor[index];
+                return ColorTexture(static_cast<size_t>(index));
+            },
+            colors);
+        if (!ok) {
+            frameIncomplete = true;
+            lastError = std::string(name) + ": missing, invalid or aliased scene color attachment";
+        }
+        return ok;
+    }
+
     void JavaPack::BeginPass(conduit::command_list& list, const std::vector<conduit::texture_handle>& colors,
-                             conduit::texture_handle depthTex, uint32_t w, uint32_t h, bool clearDepth,
-                             const std::vector<std::array<float, 4>>* clears, const char* passName,
-                             bool overwrite) {
+                             conduit::texture_handle depthTex, uint32_t w, uint32_t h, const char* passName,
+                             bool overwrite, DepthAccess access) {
         passSerial++;
-        statPasses++;
         conduit::rendering_desc rd;
         rd.color_count = static_cast<uint32_t>(colors.size());
         std::array<Gpu::TextureTransition, conduit::max_color_targets + 1> transitions{};
         size_t transitionCount = 0;
         for (size_t i = 0; i < colors.size(); i++) {
+            mipValidity.written(colors[i]);
             transitions[transitionCount++] = {colors[i], conduit::state::color_target};
             rd.colors[i].texture = colors[i];
-            const bool clear = clears && i < clears->size() && (*clears)[i][0] > -1e20f;
-            rd.colors[i].load = clear       ? conduit::load_op::clear
-                                : overwrite ? conduit::load_op::dont_care
-                                            : conduit::load_op::load;
+            const auto clear = pendingClears.take(colors[i]);
+            rd.colors[i].load = overwrite ? conduit::load_op::dont_care
+                                : clear   ? conduit::load_op::clear
+                                          : conduit::load_op::load;
             rd.colors[i].store = conduit::store_op::store;
             if (clear)
-                rd.colors[i].clear = (*clears)[i];
+                rd.colors[i].clear = clear->color;
         }
         if (depthTex) {
-            transitions[transitionCount++] = {depthTex, conduit::state::depth_write};
+            rd.depth.read_only = access == DepthAccess::ReadOnly;
+            if (rd.depth.read_only)
+                SettleClear(list, depthTex);
+            else
+                mipValidity.written(depthTex);
+            transitions[transitionCount++] = {depthTex, rd.depth.read_only
+                                                            ? conduit::state::depth_read_sampled
+                                                            : conduit::state::depth_write};
+            const auto clear = rd.depth.read_only ? std::optional<PackClear>() : pendingClears.take(depthTex);
             rd.depth.texture = depthTex;
-            rd.depth.load = clearDepth ? conduit::load_op::clear : conduit::load_op::load;
+            rd.depth.load = access == DepthAccess::Overwrite ? conduit::load_op::dont_care
+                            : clear                          ? conduit::load_op::clear
+                                                             : conduit::load_op::load;
             rd.depth.store = conduit::store_op::store;
             rd.depth.clear_depth = 1.0f;
         }
         rd.name = passName;
-        gpu.TransitionBatch(list, std::span(transitions.data(), transitionCount));
-        list.begin_rendering(rd);
+        if (!openPass || !PackContinuesPass(*openPass, rd)) {
+            FinishPass(list);
+            statPasses++;
+            gpu.TransitionBatch(list, std::span(transitions.data(), transitionCount));
+            list.begin_rendering(rd);
+            openPass = rd;
+        }
         list.set_viewport({0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f});
         list.set_scissor({0, 0, w, h});
     }
 
-    void JavaPack::ClearBuffers(conduit::command_list& list, const FrameParams& params) {
+    void JavaPack::DeferClear(const PackClear& clear) {
+        pendingClears.add(clear);
+        if (pendingClears.contains(clear.texture))
+            mipValidity.written(clear.texture);
+    }
 
-        struct Target {
-            conduit::texture_handle tex;
-            std::array<float, 4> color;
-            uint32_t w, h;
-        };
-        static thread_local std::vector<Target> targets;
-        targets.clear();
-        targets.reserve(jshader::kMaxColorTex * 2);
+    void JavaPack::SettleClear(conduit::command_list& list, conduit::texture_handle texture) {
+        if (const auto clear = pendingClears.settle(texture))
+            ClearNow(list, std::span(&*clear, 1));
+    }
+
+    void JavaPack::FinishPass(conduit::command_list& list) {
+        if (!openPass)
+            return;
+        list.end_rendering();
+        openPass.reset();
+    }
+
+    void JavaPack::ClearBuffers(conduit::command_list& list, const FrameParams& params) {
+        // Storage bindings cannot clear on load, so their textures are cleared here.
+        static thread_local std::vector<PackClear> storageClears;
+        storageClears.clear();
         for (int i = 0; i < jshader::kMaxColorTex; i++) {
             Buffer& b = bufs[static_cast<size_t>(i)];
             if (!b.used)
@@ -341,56 +410,74 @@ namespace perlin::gpu {
             if (i == 1 && instance->GetDirectives().Text("colortex1ClearColor").empty() &&
                 instance->GetDirectives().Text("gdepthClearColor").empty())
                 c = {1.0f, 1.0f, 1.0f, 1.0f};
+            b.clearColor = c;
             for (int k = 0; k < 2; k++) {
                 const conduit::texture_handle t = b.tex[k];
-                if (!t)
+                // Image aliases have one physical texture, not two color attachments.
+                if (!t || (k == 1 && t == b.tex[0]))
                     continue;
-
-                const bool clear = PackNeedsClear(cfg.clear, gpu.StateOf(t) == conduit::state::undefined);
-                // A load/store-only render pass cannot change a persistent image.
-                // Keep both ping-pong images intact and avoid redundant attachment transitions.
-                if (clear)
-                    targets.push_back({t, c, b.w, b.h});
+                // A clear that is still pending from an earlier frame keeps the color of that frame.
+                const bool undefined =
+                    gpu.StateOf(t) == conduit::state::undefined && !pendingClears.contains(t);
+                if (!cfg.clear && !PackNeedsClear(resetPackHistory, undefined))
+                    continue;
+                if (b.asImage)
+                    storageClears.push_back({t, c, b.w, b.h});
+                else
+                    DeferClear({t, c, b.w, b.h});
             }
         }
+        for (const Image& image : images)
+            if (image.clearAsTarget && image.tex && image.colorBuffer < 0)
+                storageClears.push_back({image.tex, {}, image.w, image.h});
+        ClearNow(list, storageClears);
+        DeferClear({depth[0], {}, width, height, true});
+    }
 
-        bool depthCleared = false;
-        static thread_local std::vector<conduit::texture_handle> tex;
-        static thread_local std::vector<std::array<float, 4>> clears;
-        tex.reserve(conduit::max_color_targets);
-        clears.reserve(conduit::max_color_targets);
-        while (!targets.empty()) {
-            const uint32_t w = targets.front().w, h = targets.front().h;
-            tex.clear();
-            clears.clear();
-            const uint32_t batchLimit =
-                gpu.Api() == conduit::api::webgpu
-                    ? std::max(1u, std::min(gpu.Caps().limits.max_color_targets,
-                                            gpu.Caps().limits.max_color_attachment_bytes_per_sample / 16u))
-                    : conduit::max_color_targets;
-            for (auto it = targets.begin(); it != targets.end() && tex.size() < batchLimit;) {
-                if (it->w == w && it->h == h) {
-                    tex.push_back(it->tex);
-                    clears.push_back(it->color);
-                    it = targets.erase(it);
+    void JavaPack::ClearNow(conduit::command_list& list, std::span<const PackClear> clears) {
+        uint32_t limit = std::clamp(gpu.Caps().limits.max_color_targets, 1u, conduit::max_color_targets);
+        if (gpu.Api() == conduit::api::webgpu)
+            limit =
+                std::max(1u, std::min(limit, gpu.Caps().limits.max_color_attachment_bytes_per_sample / 16u));
+        static thread_local std::vector<PackClear> remaining;
+        remaining.assign(clears.begin(), clears.end());
+        while (!remaining.empty()) {
+            const PackClear first = remaining.front();
+            conduit::rendering_desc rd;
+            rd.name = "pack clear";
+            std::array<Gpu::TextureTransition, conduit::max_color_targets + 1> transitions{};
+            size_t count = 0;
+            std::erase_if(remaining, [&](const PackClear& clear) {
+                if (clear.width != first.width || clear.height != first.height ||
+                    (clear.depth ? static_cast<bool>(rd.depth.texture) : rd.color_count == limit))
+                    return false;
+                if (clear.depth) {
+                    rd.depth.texture = clear.texture;
+                    rd.depth.load = conduit::load_op::clear;
+                    rd.depth.store = conduit::store_op::store;
+                    rd.depth.clear_depth = 1.0f;
                 } else {
-                    ++it;
+                    auto& target = rd.colors[rd.color_count++];
+                    target.texture = clear.texture;
+                    target.load = conduit::load_op::clear;
+                    target.store = conduit::store_op::store;
+                    target.clear = clear.color;
                 }
-            }
-            const bool withDepth = !depthCleared && w == width && h == height;
-            depthCleared = depthCleared || withDepth;
-            BeginPass(list, tex, withDepth ? depth[0] : conduit::texture_handle{}, w, h, withDepth, &clears,
-                      "pack clear");
-            list.end_rendering();
-        }
-        if (!depthCleared) {
-            BeginPass(list, {}, depth[0], width, height, true, nullptr, "pack depth clear");
+                mipValidity.written(clear.texture);
+                transitions[count++] = {clear.texture, clear.depth ? conduit::state::depth_write
+                                                                   : conduit::state::color_target};
+                return true;
+            });
+            FinishPass(list);
+            statPasses++;
+            gpu.TransitionBatch(list, std::span(transitions.data(), count));
+            list.begin_rendering(rd);
             list.end_rendering();
         }
     }
 
     bool JavaPack::DrawLayers(conduit::command_list& list, const char* programName,
-                              const std::vector<RenderLayer>& layers, bool translucent, bool shadow,
+                              std::initializer_list<RenderLayer> layers, bool translucent, bool shadow,
                               int stage, float alphaRef) {
         bool any = false;
         if (trace)
@@ -400,43 +487,47 @@ namespace perlin::gpu {
         for (RenderLayer layer : layers) {
             const auto& list2 =
                 shadow ? shadowRuns[static_cast<size_t>(layer)] : layerRuns[static_cast<size_t>(layer)];
-            any = any || !list2.empty();
+            any = any || !list2.empty() || (!shadow && HasGpuRuns(layer));
         }
         if (!any)
             return true;
         Program* p = GetProgram(programName, false, nullptr, nullptr, conduit::format::unknown,
                                 AlphaFor(programName, alphaRef));
-        if (!p)
+        if (!p) {
+            if (const auto source = instance->Program(programName); source && source->found) {
+                frameIncomplete = true;
+                if (!pipelinePending && lastError.empty())
+                    lastError = std::string(programName) + ": terrain program unavailable";
+            }
             return false;
+        }
 
-        std::vector<conduit::texture_handle> colors;
+        static thread_local std::vector<conduit::texture_handle> colors;
+        colors.clear();
         conduit::texture_handle depthTarget;
         uint32_t w = width, h = height;
         PipeState st;
-        if (shadow) {
-            for (auto i : shadowColor)
-                if (i)
-                    colors.push_back(i);
-            depthTarget = shadowDepth;
+        st.compactLight = meshes.ExtensionBytes() == kCompactPackBytes;
+        if (!SceneAttachments(*p, shadow, colors, programName))
+            return false;
+        depthTarget = shadow ? shadowDepth : depth[0];
+        if (shadow)
             w = h = static_cast<uint32_t>(config.shadowMapResolution);
-        } else {
-            for (int idx : p->attachments) {
-                if (idx < 0 || idx >= jshader::kMaxColorTex)
-                    idx = 0;
-                Buffer& b = bufs[static_cast<size_t>(idx)];
-                if (!b.used)
-                    b.used = true;
-                colors.push_back(b.tex[b.cur] ? b.tex[b.cur] : bufs[0].tex[bufs[0].cur]);
-            }
-            depthTarget = depth[0];
+        if (!depthTarget) {
+            frameIncomplete = true;
+            lastError = std::string(programName) + ": missing scene depth attachment";
+            return false;
         }
-        if (colors.empty() && !shadow)
-            return true;
-        std::vector<conduit::texture_handle> attached = colors;
+        static thread_local std::vector<conduit::texture_handle> attached;
+        attached = colors;
         attached.push_back(depthTarget);
         const conduit::bind_group_handle textures = Textures(list, *p, attached);
-        if (!textures)
+        if (!textures) {
+            frameIncomplete = true;
+            if (lastError.empty())
+                lastError = std::string(programName) + ": terrain textures unavailable";
             return false;
+        }
         st.colorCount = static_cast<uint32_t>(colors.size());
         for (size_t i = 0; i < colors.size(); i++) {
             const conduit::texture_desc* td = gpu.Dev().get_desc(colors[i]);
@@ -462,11 +553,11 @@ namespace perlin::gpu {
         draw.renderStage = stage;
 
         const bool prepassed = !shadow && !translucent && layers.size() == 1 &&
-                               layers[0] == RenderLayer::Solid &&
+                               *layers.begin() == RenderLayer::Solid &&
                                DepthPrepass(list, *p, draw, textures, depthTarget, w, h);
-        BeginPass(list, colors, depthTarget, w, h, false, nullptr, shadow ? "pack shadow" : "pack scene");
+        BeginPass(list, colors, depthTarget, w, h, shadow ? "pack shadow" : "pack scene");
         if (!BindUniforms(list, *p, draw)) {
-            list.end_rendering();
+            frameIncomplete = true;
             return false;
         }
         list.set_bind_group(1, textures);
@@ -474,7 +565,8 @@ namespace perlin::gpu {
         for (RenderLayer layer : layers) {
             const auto& runList =
                 shadow ? shadowRuns[static_cast<size_t>(layer)] : layerRuns[static_cast<size_t>(layer)];
-            if (runList.empty())
+            const bool gpuRuns = !shadow && HasGpuRuns(layer);
+            if (runList.empty() && !gpuRuns)
                 continue;
             PipeState ls = st;
             ls.cull = !shadow && ((layer == RenderLayer::Solid && config.backFaceSolid) ||
@@ -500,16 +592,40 @@ namespace perlin::gpu {
             }
             const conduit::pipeline_handle pipe = PipelineFor(*p, ls);
             if (!pipe) {
-                Log("jshader", "{}: pipeline creation failed", programName);
-                continue;
+                frameIncomplete = true;
+                if (!pipelinePending && lastError.empty())
+                    lastError = std::string(programName) + ": terrain pipeline unavailable";
+                break;
             }
             list.set_pipeline(pipe);
-            DrawRunList(list, runList, layer);
+            if (gpuRuns)
+                DrawGpuRuns(list, layer);
+            else
+                DrawRunList(list, runList, layer);
         }
-        list.end_rendering();
         if (p->imageMask || !config.bufferObjects.empty())
             StorageBarrier(list, *p);
-        return true;
+        return !frameIncomplete;
+    }
+
+    bool JavaPack::HasGpuRuns(RenderLayer layer) const {
+        return terrainCull && terrainCull->ReadyForDraw() && !terrainCull->Buckets(layer).empty();
+    }
+
+    void JavaPack::DrawGpuRuns(conduit::command_list& list, RenderLayer layer) {
+        constexpr uint32_t stride = sizeof(conduit::draw_indexed_indirect_command);
+        for (const auto& bucket : terrainCull->Buckets(layer)) {
+            const auto vb = meshes.Extension(bucket.page);
+            const auto ib = meshes.Indices(bucket.page, layer);
+            if (!vb || !ib) {
+                frameIncomplete = true;
+                continue;
+            }
+            list.set_vertex_buffer(0, vb);
+            list.set_index_buffer(ib, conduit::index_type::u32);
+            list.draw_indexed_indirect(terrainCull->Commands(), uint64_t(bucket.firstCommand) * stride,
+                                       bucket.commands, stride);
+        }
     }
 
     void JavaPack::DrawRunList(conduit::command_list& list, const std::vector<ChunkMeshStore::Run>& runList,
@@ -556,6 +672,7 @@ namespace perlin::gpu {
             const conduit::buffer_handle vb = meshes.Extension(runList[i].page);
             const conduit::buffer_handle ib = meshes.Indices(runList[i].page, layer);
             if (!vb || !ib) {
+                frameIncomplete = true;
                 i = j;
                 continue;
             }
@@ -619,6 +736,9 @@ namespace perlin::gpu {
     bool JavaPack::DepthPrepass(conduit::command_list& list, Program& p, const jshader::PackDrawState& draw,
                                 conduit::bind_group_handle textures, conduit::texture_handle depthTarget,
                                 uint32_t w, uint32_t h) {
+        // The legacy depth-only fragment override is not linked to the evaluation stage.
+        if (p.patchControlPoints || p.gs)
+            return false;
         if (prepassState < 0) {
             prepassState = 0;
             if (std::getenv("PERLIN_PACK_PREPASS") && !p.imageMask && config.bufferObjects.empty() &&
@@ -637,6 +757,7 @@ namespace perlin::gpu {
         if (runList.empty())
             return false;
         PipeState ps;
+        ps.compactLight = meshes.ExtensionBytes() == kCompactPackBytes;
         ps.colorCount = 0;
         ps.depth = conduit::format::d32_float;
         ps.depthTest = true;
@@ -649,16 +770,13 @@ namespace perlin::gpu {
         fragmentOverride = {};
         if (!pipe)
             return false;
-        BeginPass(list, {}, depthTarget, w, h, false, nullptr, "pack depth prepass");
-        if (!BindUniforms(list, p, draw)) {
-            list.end_rendering();
+        BeginPass(list, {}, depthTarget, w, h, "pack depth prepass");
+        if (!BindUniforms(list, p, draw))
             return false;
-        }
         list.set_bind_group(1, textures);
         BindStorage(list, p);
         list.set_pipeline(pipe);
         DrawRunList(list, runList, RenderLayer::Solid);
-        list.end_rendering();
         return true;
     }
 
@@ -669,24 +787,23 @@ namespace perlin::gpu {
         const bool partial = shadowPartial && shadowCacheValid && shadowCacheDepth;
         if (partial) {
             GpuMark(list, "shadow cached");
-            CopyDepth(list, shadowCacheDepth, shadowDepth);
-            for (int i = 0; i < 2; i++)
-                if (shadowColor[i] && shadowCacheColor[i])
-                    CopyDepth(list, shadowCacheColor[i], shadowColor[i]);
+            const AttachmentCopy copies[] = {{shadowCacheDepth, shadowDepth},
+                                             {shadowCacheColor[0], shadowColor[0]},
+                                             {shadowCacheColor[1], shadowColor[1]}};
+            CopyAttachments(list, copies);
             shadowCacheAge++;
         } else {
-            std::vector<conduit::texture_handle> colors;
-            std::vector<std::array<float, 4>> clears;
-            for (int i = 0; i < 2; i++)
-                if (shadowColor[i] && (config.shadowColorClear[i] || !shadowCleared)) {
-                    colors.push_back(shadowColor[i]);
-                    clears.push_back({config.shadowColorClearColor[i][0], config.shadowColorClearColor[i][1],
-                                      config.shadowColorClearColor[i][2],
-                                      config.shadowColorClearColor[i][3]});
-                }
             const uint32_t res = static_cast<uint32_t>(config.shadowMapResolution);
-            BeginPass(list, colors, shadowDepth, res, res, true, &clears, "pack shadow clear");
-            list.end_rendering();
+            for (int i = 0; i < 2; ++i) {
+                for (auto tex : {shadowColor[i], shadowColorAlt[i]}) {
+                    if (!tex || (!config.shadowColorClear[i] && shadowCleared &&
+                                 gpu.StateOf(tex) != conduit::state::undefined))
+                        continue;
+                    const auto* c = config.shadowColorClearColor[i];
+                    DeferClear({tex, {c[0], c[1], c[2], c[3]}, res, res});
+                }
+            }
+            DeferClear({shadowDepth, {}, res, res, true});
             shadowCleared = true;
         }
         using K = ExternalDraw::Kind;
@@ -695,10 +812,10 @@ namespace perlin::gpu {
             DrawLayers(list, "shadow_solid", {RenderLayer::Solid}, false, true, 8, -1.0f);
         }
         if (!partial && shadowCacheOn && shadowSkipState == 1 && EnsureShadowCache()) {
-            CopyDepth(list, shadowDepth, shadowCacheDepth);
-            for (int i = 0; i < 2; i++)
-                if (shadowColor[i] && shadowCacheColor[i])
-                    CopyDepth(list, shadowColor[i], shadowCacheColor[i]);
+            const AttachmentCopy copies[] = {{shadowDepth, shadowCacheDepth},
+                                             {shadowColor[0], shadowCacheColor[0]},
+                                             {shadowColor[1], shadowCacheColor[1]}};
+            CopyAttachments(list, copies);
             shadowCacheValid = true;
             shadowCacheGeneration = meshes.Generation();
             shadowCacheAge = 0;
@@ -712,10 +829,16 @@ namespace perlin::gpu {
         DrawExternal(list, {K::Entity, K::EntityTranslucent, K::Lightning}, true);
         DrawExternal(list, {K::Block}, true);
         GpuMark(list, "shadow copy");
-        if (shadowDepthNoTranslucents)
-            CopyDepth(list, shadowDepth, shadowDepthNoTranslucents);
+        const bool waterDraw = config.shadowTerrain && config.shadowTranslucent &&
+                               (!shadowRuns[static_cast<size_t>(RenderLayer::Translucent)].empty() ||
+                                !shadowRuns[static_cast<size_t>(RenderLayer::TranslucentCull)].empty());
+        sharedShadowSnapshot =
+            PackShareShadowDepth(static_cast<bool>(shadowDepthNoTranslucents), shadowReadsHistory, waterDraw,
+                                 config.shadowMipmap[0], config.shadowMipmap[1]);
+        if (shadowDepthNoTranslucents && !sharedShadowSnapshot)
+            CopyAttachment(list, shadowDepth, shadowDepthNoTranslucents);
         GpuMark(list, "shadow water");
-        if (config.shadowTerrain && config.shadowTranslucent)
+        if (waterDraw)
             DrawLayers(list, "shadow_water", {RenderLayer::Translucent, RenderLayer::TranslucentCull}, false,
                        true, 17, -1.0f);
     }
@@ -749,19 +872,19 @@ namespace perlin::gpu {
                                 AlphaFor(programName, -1.0f));
         if (!p || count == 0)
             return;
-        std::vector<conduit::texture_handle> colors;
-        for (int idx : p->attachments) {
-            if (idx < 0 || idx >= jshader::kMaxColorTex)
-                idx = 0;
-            Buffer& b = bufs[static_cast<size_t>(idx)];
-            b.used = true;
-            colors.push_back(b.tex[b.cur] ? b.tex[b.cur] : bufs[0].tex[bufs[0].cur]);
-        }
-        if (colors.empty())
+        static thread_local std::vector<conduit::texture_handle> colors;
+        colors.clear();
+        if (!SceneAttachments(*p, false, colors, programName) || colors.empty())
             return;
         textureOverride = texture;
-        std::vector<conduit::texture_handle> attached = colors;
-        attached.push_back(depth[0]);
+        static thread_local std::vector<conduit::texture_handle> attached;
+        attached = colors;
+        // When sky shaders sample the scene depth, binding that same
+        // image for writing would force a full-size feedback copy.
+        const bool attachDepth = PackAttachDepth(false, !colors.empty(), p->mayWriteDepth);
+        const auto skyDepth = attachDepth ? depth[0] : conduit::texture_handle{};
+        if (skyDepth)
+            attached.push_back(skyDepth);
         const conduit::bind_group_handle textures = Textures(list, *p, attached);
         textureOverride = {};
         if (!textures)
@@ -772,7 +895,8 @@ namespace perlin::gpu {
             const conduit::texture_desc* td = gpu.Dev().get_desc(colors[i]);
             st.colors[i] = td ? td->format : conduit::format::rgba8_unorm;
         }
-        st.depth = conduit::format::d32_float;
+        if (skyDepth)
+            st.depth = conduit::format::d32_float;
         st.depthTest = false;
         st.depthWrite = false;
         const jshader::ProgramConfig* pc = config.Find(programName);
@@ -793,31 +917,31 @@ namespace perlin::gpu {
         const conduit::pipeline_handle pipe = PipelineFor(*p, st);
         if (!pipe)
             return;
-        BeginPass(list, colors, depth[0], width, height, false, nullptr, "pack sky");
+        BeginPass(list, colors, skyDepth, width, height, "pack sky");
         jshader::PackDrawState d = TerrainDraw();
         std::memcpy(d.modelView, modelView, sizeof(d.modelView));
         d.renderStage = stage;
         if (colorModulator)
             std::memcpy(d.colorModulator, colorModulator, sizeof(d.colorModulator));
-        if (!BindUniforms(list, *p, d)) {
-            list.end_rendering();
+        if (!BindUniforms(list, *p, d))
             return;
-        }
         list.set_bind_group(1, textures);
         BindStorage(list, *p);
         list.set_pipeline(pipe);
         list.set_vertex_buffer(0, ring ? ring : vb,
                                ring ? ringOffset : static_cast<uint64_t>(first) * kPackVertexBytes);
         list.draw(count, 1, 0, 0);
-        list.end_rendering();
+        StorageBarrier(list, *p);
     }
 
     void JavaPack::DrawSkyMesh(conduit::command_list& list, const PackMesh& mesh, const SkyLayer& layer) {
         if (mesh.Empty())
             return;
         const gpu::RingSlice slice = gpu.Ring(mesh.SizeBytes(), 16);
-        if (!slice.data)
+        if (!slice.data) {
+            frameIncomplete = true;
             return;
+        }
         std::memcpy(slice.data, mesh.bytes.data(), mesh.SizeBytes());
         DrawSkyObjects(list, layer.program, layer.stage, {}, 0, mesh.count, slice.buffer, slice.offset,
                        layer.modelView, layer.texture, layer.additive, layer.colorModulator);
@@ -852,7 +976,8 @@ namespace perlin::gpu {
         if (!skyStatic)
             return;
 
-        DrawSkyMesh(list, sky::Dome(frameState.skyColor), {"gbuffers_skybasic", 1, rotation, {}});
+        sky::Dome(skyDome, frameState.skyColor);
+        DrawSkyMesh(list, skyDome, {"gbuffers_skybasic", 1, rotation, {}});
         if (frame.sky.sunrise[3] > 0.0f)
             DrawSkyMesh(list, sky::SunriseFan(frame.sky.sunrise, static_cast<float>(angle)),
                         {"gbuffers_skybasic", 2, rotation, {}});
@@ -885,7 +1010,7 @@ namespace perlin::gpu {
             return;
         if (dimension == "world1")
             DrawEndSky(list, rotation);
-        else
+        else if (frame.sky.enabled)
             DrawOverworldSky(list, rotation);
     }
 

@@ -8,11 +8,12 @@
 #include <map>
 #include <unordered_set>
 #include <algorithm>
-#include "world/level/block/BlockPalette.hpp"
+#include "world/level/block/Blocks.hpp"
 #include "client/systems/resources/TextureLoader.hpp"
 #include "util/Resources.hpp"
 #include "util/ResourcePaths.hpp"
 #include "client/systems/resources/TexturePack.hpp"
+#include "client/systems/resources/TextureStems.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -56,16 +57,16 @@ namespace perlin {
                 const json::Value* data = doc.Find("texture_data");
                 if (!data || !data->IsObject())
                     continue;
-                for (const auto& [key, value] : data->object) {
+                for (const auto& [key, value] : data->ObjectOrEmpty()) {
                     const json::Value* tex = value.Find("textures");
                     if (!tex)
                         continue;
-                    if (tex->IsArray() && !tex->array.empty())
-                        tex = &tex->array[0];
+                    if (tex->IsArray() && !tex->ArrayOrEmpty().empty())
+                        tex = &tex->ArrayOrEmpty()[0];
                     if (tex->IsObject())
                         tex = tex->Find("path");
                     if (tex && tex->IsString())
-                        pathByKey[key] = tex->string;
+                        pathByKey[key] = tex->StringOrEmpty();
                 }
             }
         }
@@ -99,7 +100,7 @@ namespace perlin {
                 std::string error;
                 if (!json::Value::Parse(contents, doc, error) || !doc.IsObject())
                     continue;
-                for (const auto& [blockName, entry] : doc.object) {
+                for (const auto& [blockName, entry] : doc.ObjectOrEmpty()) {
                     if (!entry.IsObject())
                         continue;
                     const json::Value* tex = entry.Find("textures");
@@ -110,11 +111,11 @@ namespace perlin {
                         key = "minecraft:" + key;
                     std::map<std::string, std::string> faces;
                     if (tex->IsString()) {
-                        faces["*"] = tex->string;
+                        faces["*"] = tex->StringOrEmpty();
                     } else if (tex->IsObject()) {
-                        for (const auto& [face, v] : tex->object)
+                        for (const auto& [face, v] : tex->ObjectOrEmpty())
                             if (v.IsString())
-                                faces[face] = v.string;
+                                faces[face] = v.StringOrEmpty();
                     }
                     if (!faces.empty())
                         legacyFaces[key] = std::move(faces);
@@ -124,6 +125,7 @@ namespace perlin {
 
         void ScanTextureStems(const std::vector<std::string>& serverDirs, PathMap& stems) {
             for (const std::string& dir : serverDirs) {
+                const size_t inside = texture_stems::InsideStart(dir);
                 std::error_code ec;
                 for (std::filesystem::recursive_directory_iterator
                          it(std::filesystem::path(dir) / "textures",
@@ -132,24 +134,13 @@ namespace perlin {
                      !ec && it != end; it.increment(ec)) {
                     if (!it->is_regular_file(ec))
                         continue;
-                    std::string name = it->path().filename().string();
-                    constexpr std::string_view kSet = ".texture_set.json";
-                    std::string stem;
-                    size_t extSize = 0;
-                    if (name.size() > kSet.size() &&
-                        name.compare(name.size() - kSet.size(), kSet.size(), kSet) == 0) {
-                        stem = name.substr(0, name.size() - kSet.size());
-                        extSize = kSet.size();
-                    } else {
-                        const std::string ext = it->path().extension().string();
-                        if (ext != ".png" && ext != ".tga")
-                            continue;
-                        stem = it->path().stem().string();
-                        extSize = ext.size();
-                    }
-                    std::string rel = std::filesystem::relative(it->path(), dir, ec).generic_string();
-                    rel.resize(rel.size() - extSize);
-                    stems.emplace(std::move(stem), std::move(rel));
+                    std::string path = it->path().generic_string();
+                    const size_t name = path.rfind('/') + 1;
+                    const size_t ending = texture_stems::EndingLength(std::string_view(path).substr(name));
+                    if (!ending)
+                        continue;
+                    path.resize(path.size() - ending);
+                    stems.try_emplace(path.substr(name), path, inside);
                 }
             }
         }
@@ -165,10 +156,38 @@ namespace perlin {
         // large server pack may include hundreds of unrelated cosmetics and
         // decorative sheets; scanning them all eagerly delays the first frame.
         serverTextureReads.Clear();
+        serverTextureIndex.Clear();
+        texturePackDirsValid = false;
         ReadServerTexturePaths(serverDirs, customCtx.pathByKey);
+        for (const auto& dir : serverDirs) {
+            const auto doc =
+                json::Document::Parse(file::Read(dir + "/textures/flipbook_textures.json"), true);
+            if (!doc)
+                continue;
+            for (const auto def : doc->root().items()) {
+                auto animation = ParseFlipbook(def);
+                if (!animation.atlasTile.empty() && !animation.path.empty())
+                    customCtx.flipbooks.insert_or_assign(animation.atlasTile, std::move(animation));
+            }
+        }
         ReadVanillaTexturePaths(vanillaRpRoot, customCtx.vanillaPathByKey);
         ReadLegacyFaces(serverDirs, customCtx.legacyFaces);
         ScanTextureStems(serverDirs, customCtx.stems);
+    }
+
+    int BlockLibrary::FetchCustomAnimation(const std::string& atlasTile, const std::string& path,
+                                           const std::string& root) {
+        const auto found = customCtx.flipbooks.find(atlasTile);
+        if (found == customCtx.flipbooks.end())
+            return 0;
+        auto animation = found->second;
+        // A geometry sheet can supply several independently cropped tiles of this animation.
+        animation.atlasTile = "server:" + atlasTile;
+        if (const auto hash = path.find('#'); hash != std::string::npos) {
+            animation.path += path.substr(hash);
+            animation.atlasTile += path.substr(hash);
+        }
+        return FetchTile(animation.path, root, &animation);
     }
 
     int BlockLibrary::ResolveCustomFace(const CustomBlockDef& def,
@@ -185,6 +204,8 @@ namespace perlin {
                                      : v != customCtx.vanillaPathByKey.end() ? v->second
                                                                              : "textures/blocks/" + f->second;
             pathOut = path;
+            if (const int tile = FetchCustomAnimation(f->second, path, vanillaRpRoot))
+                return tile;
             return FetchOrSynth(path, vanillaRpRoot, def.name + "/" + f->second, customCtx.stems);
         }
         return -1;
@@ -215,6 +236,18 @@ namespace perlin {
         appearances[blockName] = std::move(appearance);
     }
 
+    void BlockLibrary::StoreCustomAppearance(const std::string& blockName, BlockAppearance appearance) {
+        // The game shows a server block without geometry of its own as a full cube.
+        appearance.carriedFaces = {};
+        if (!geometry.Has(blockName)) {
+            const auto side = [&](int i) {
+                return appearance.sideTile[i] ? appearance.sideTile[i] : appearance.side;
+            };
+            appearance.carriedFaces = {appearance.bottom, appearance.top, side(3), side(2), side(1), side(0)};
+        }
+        StoreAppearance(blockName, std::move(appearance));
+    }
+
     void BlockLibrary::AddCustomAppearance(const CustomBlockDef& def, const std::string& vanillaRpRoot) {
         std::map<std::string, std::string> faceTex = def.faceTexture;
         if (faceTex.empty())
@@ -232,7 +265,7 @@ namespace perlin {
             if (const BlockAppearance* base = FindVanillaBaseFor(def.name)) {
                 BlockAppearance copy = *base;
                 copy.cutout = def.cutout || base->cutout;
-                StoreAppearance(def.name, std::move(copy));
+                StoreCustomAppearance(def.name, std::move(copy));
                 return;
             }
             const std::string guess = "textures/blocks/" + AfterColon(def.name);
@@ -262,16 +295,19 @@ namespace perlin {
         a.texSide = pSide;
         a.texBottom = pBottom.empty() ? pSide : pBottom;
         a.cutout = def.cutout;
-        StoreAppearance(def.name, std::move(a));
+        StoreCustomAppearance(def.name, std::move(a));
     }
 
     bool BlockLibrary::ApplyCustom(const std::string& vanillaRpRoot, double budgetMs) {
         if (!ServerBlocks::Instance().Pending()) {
 
             serverTextureReads.Clear();
+            serverTextureIndex.Clear();
+            texturePackDirsValid = false;
             localTextureReads.Clear();
             return false;
         }
+        const auto buildStart = std::chrono::steady_clock::now();
         ServerBlocks& serverBlocks = ServerBlocks::Instance();
         std::vector<CustomBlockDef> defs = serverBlocks.Take();
 
@@ -283,28 +319,30 @@ namespace perlin {
             BuildCustomContext(vanillaRpRoot, serverDirs, ctxKey);
         const auto& stems = customCtx.stems;
         bool any = false;
-        const BlockGeometry::FetchFn fetchGeometry = [this, &stems](const std::string& p,
-                                                                    const std::string& root) {
-            fetchingGeometry = true;
-            int tile = FetchTile(p, root);
-            if (tile == 0) {
-                const size_t hash = p.find('#');
-                const std::string base = p.substr(0, hash),
-                                  cell = hash == std::string::npos ? "" : p.substr(hash);
-                const size_t slash = base.find_last_of('/');
-                const auto found = stems.find(slash == std::string::npos ? base : base.substr(slash + 1));
-                if (found != stems.end())
-                    tile = FetchTile(found->second + cell, root);
-            }
-            fetchingGeometry = false;
-            return tile;
-        };
+        const BlockGeometry::FetchFn fetchGeometry =
+            [this, &stems](const BlockGeometry::MaterialTexture& texture, const std::string& root) {
+                const auto& p = texture.path;
+                if (const int tile = FetchCustomAnimation(texture.atlasTile, p, root))
+                    return tile;
+                fetchingGeometry = true;
+                int tile = FetchTile(p, root);
+                if (tile == 0) {
+                    const size_t hash = p.find('#');
+                    const std::string base = p.substr(0, hash),
+                                      cell = hash == std::string::npos ? "" : p.substr(hash);
+                    const size_t slash = base.find_last_of('/');
+                    const auto found = stems.find(slash == std::string::npos ? base : base.substr(slash + 1));
+                    if (found != stems.end())
+                        tile = FetchTile(found->second + cell, root);
+                }
+                fetchingGeometry = false;
+                return tile;
+            };
 
         const auto isSlabSheet = [](const CustomBlockDef& d) {
             const std::string shortName = AfterColon(d.name);
             return d.json.contains(".slab.") || (shortName.size() > 5 && shortName.ends_with("_slab"));
         };
-        const auto buildStart = std::chrono::steady_clock::now();
         const size_t slabCount =
             static_cast<size_t>(std::stable_partition(defs.begin(), defs.end(), isSlabSheet) - defs.begin());
         customBuildTotal.store(static_cast<int>(defs.size()));
@@ -316,7 +354,8 @@ namespace perlin {
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart)
                         .count() > budgetMs) {
                 ServerBlocks::Instance().Return(std::vector<CustomBlockDef>(
-                    defs.begin() + static_cast<std::ptrdiff_t>(defIndex), defs.end()));
+                    std::make_move_iterator(defs.begin() + static_cast<std::ptrdiff_t>(defIndex)),
+                    std::make_move_iterator(defs.end())));
                 defs.resize(defIndex);
                 break;
             }
@@ -340,6 +379,8 @@ namespace perlin {
         // only after cutting, and retain them across budgeted build slices.
         if (!ServerBlocks::Instance().Pending()) {
             serverTextureReads.Clear();
+            serverTextureIndex.Clear();
+            texturePackDirsValid = false;
             localTextureReads.Clear();
         }
         Log("blocks", "custom blocks built: {} definitions, {} atlas tiles in total, {} ms", defs.size(),

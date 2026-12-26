@@ -8,7 +8,9 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
+#include <string_view>
 
 #if PERLIN_SPIRV_OPT
 #include <spirv-tools/optimizer.hpp>
@@ -29,6 +31,10 @@ namespace perlin::jshader {
                 return EShLangVertex;
             case Stage::Geometry:
                 return EShLangGeometry;
+            case Stage::TessControl:
+                return EShLangTessControl;
+            case Stage::TessEvaluation:
+                return EShLangTessEvaluation;
             case Stage::Compute:
                 return EShLangCompute;
             default:
@@ -90,6 +96,8 @@ namespace perlin::jshader {
                         std::string& log) {
         Init();
         glslang::TShader shader(Lang(stage));
+        // A NaN clamped in one pass must not poison later lighting and history passes.
+        shader.setNanMinMaxClamp(true);
         const char* src = glsl.c_str();
         shader.setStrings(&src, 1);
         shader.setEnvInput(glslang::EShSourceGlsl, Lang(stage), glslang::EShClientVulkan, 450);
@@ -113,6 +121,105 @@ namespace perlin::jshader {
         log = logger.getAllMessages();
         OptimizeSpirv(spirv);
         return !spirv.empty();
+    }
+
+    template <size_t N>
+    static bool CompileLinkedGraphics(const ProgramResult& source,
+                                       std::array<std::vector<uint32_t>, N>& spirv, std::string& log) {
+        Init();
+        if (!source.ok() || source.Stages().size() != N) {
+            log = "incomplete multi-stage graphics program";
+            return false;
+        }
+        const auto stages = source.Stages();
+        const char* names[] = {"vertex", N == 3 ? "geometry" : "tessellation control",
+                               N == 3 ? "fragment" : "tessellation evaluation", "fragment"};
+        std::array<std::unique_ptr<glslang::TShader>, N> shaders;
+        std::array<const char*, N> strings{};
+        glslang::TProgram program;
+        const auto messages = static_cast<EShMessages>(EShMsgSpvRules | EShMsgVulkanRules);
+        for (size_t i = 0; i < stages.size(); ++i) {
+            const auto lang = Lang(stages[i]->stage);
+            strings[i] = stages[i]->glsl.c_str();
+            auto& shader = shaders[i];
+            shader = std::make_unique<glslang::TShader>(lang);
+            shader->setNanMinMaxClamp(true);
+            shader->setStrings(&strings[i], 1);
+            shader->setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 450);
+            shader->setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
+            shader->setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
+            if (!shader->parse(GetDefaultResources(), 450, false, messages)) {
+                log = std::string(names[i]) + ": " + shader->getInfoLog();
+                return false;
+            }
+            program.addShader(shader.get());
+        }
+        if (!program.link(messages)) {
+            log = program.getInfoLog();
+            return false;
+        }
+        log.clear();
+        for (size_t i = 0; i < stages.size(); ++i) {
+            const auto* intermediate = program.getIntermediate(Lang(stages[i]->stage));
+            if (!intermediate) {
+                log += std::string("missing intermediate for ") + names[i];
+                return false;
+            }
+            spv::SpvBuildLogger logger;
+            glslang::SpvOptions options;
+            options.disableOptimizer = true;
+            glslang::GlslangToSpv(*intermediate, spirv[i], &logger, &options);
+            log += logger.getAllMessages();
+            OptimizeSpirv(spirv[i]);
+            if (spirv[i].empty())
+                return false;
+        }
+        return true;
+    }
+
+    bool CompileTessellationToSpirv(const ProgramResult& source,
+                                    std::array<std::vector<uint32_t>, 4>& spirv, std::string& log) {
+        if (!source.tessellated)
+            return false;
+        if (CompileLinkedGraphics(source, spirv, log))
+            return true;
+        // glslang treats a patch-qualified evaluation input array as
+        // per-vertex when linking. Only bypass that diagnostic when every
+        // reported pair has identical declarations. TransformProgram has
+        // already resolved and type-checked the per-patch interface.
+        std::string_view errors(log);
+        constexpr std::string_view header =
+            "ERROR: Linking tessellation control and tessellation evaluation stages: Array sizes must be compatible:\n";
+        constexpr std::string_view control = "    tessellation control stage: ";
+        constexpr std::string_view evaluation = "    tessellation evaluation stage: ";
+        if (!source.ok() || !errors.starts_with(header))
+            return false;
+        while (errors.starts_with(header)) {
+            errors.remove_prefix(header.size());
+            const size_t newline = errors.find('\n');
+            const std::string_view lhs = errors.substr(0, newline);
+            if (newline == std::string_view::npos || !lhs.starts_with(control))
+                return false;
+            errors.remove_prefix(newline + 1);
+            const size_t end = errors.find('\n');
+            const std::string_view rhs = errors.substr(0, end);
+            if (end == std::string_view::npos || !rhs.starts_with(evaluation) ||
+                lhs.substr(control.size()) != rhs.substr(evaluation.size()))
+                return false;
+            errors.remove_prefix(end + 1);
+        }
+        if (errors.find_first_not_of(" \t\r\n") != std::string_view::npos)
+            return false;
+        const auto stages = source.Stages();
+        for (size_t i = 0; i < stages.size(); ++i)
+            if (!CompileToSpirv(stages[i]->glsl, stages[i]->stage, spirv[i], log))
+                return false;
+        return true;
+    }
+
+    bool CompileGeometryToSpirv(const ProgramResult& source,
+                                 std::array<std::vector<uint32_t>, 3>& spirv, std::string& log) {
+        return source.geometryEnabled && CompileLinkedGraphics(source, spirv, log);
     }
 
     bool HlslToSpirv(const std::string& hlslIn, Stage stage, std::vector<uint32_t>& spirv, std::string& log) {

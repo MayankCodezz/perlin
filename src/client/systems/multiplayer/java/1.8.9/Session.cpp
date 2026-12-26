@@ -19,8 +19,8 @@ namespace perlin::java::session::v189 {
         return movement.last.yaw;
     }
 
-    Packet Session::EncodeInteract(uint32_t target, bool,
-                                   const std::optional<std::array<float, 3>>& point) const {
+    Packet Session::EncodeInteract(uint32_t target, bool, const std::optional<std::array<float, 3>>& point,
+                                   bool) const {
         Packet packet{0x02, {}};
         packet.body.Var(target);
         packet.body.Var(point ? 2 : 0);
@@ -33,6 +33,27 @@ namespace perlin::java::session::v189 {
 
     Packet Session::EncodeSwing(bool) const {
         return {0x0a, {}};
+    }
+
+    std::optional<Packet> Session::EncodeSign(const SignText& sign) const {
+        auto body = SignEditPacket(sign.x, sign.y, sign.z, sign.text);
+        if (!sign.front || !body)
+            return std::nullopt;
+        return Packet{0x12, std::move(*body)};
+    }
+
+    std::optional<Packet> Session::EncodeBook(const BookState& book, int, bool sign,
+                                              std::string_view author) const {
+        auto body = BookPayloadBody(book, sign, author);
+        return body ? std::optional(Packet{0x17, std::move(*body)}) : std::nullopt;
+    }
+
+    Packet Session::EncodeCompletion(uint32_t, std::string_view text,
+                                     const std::optional<std::array<int, 3>>& block) const {
+        Packet packet{0x14, {}};
+        packet.body.String(text);
+        WriteCompletionTarget(packet.body, block);
+        return packet;
     }
 
     Packet EncodeUse(const std::optional<BlockHit>& hit, const Slot& held) {
@@ -70,6 +91,7 @@ namespace perlin::java::session::v189 {
         Correction correction;
         if (!ReadPositionLook(in, previous, correction.pose))
             return false;
+        WrapRotation(correction.pose);
         out = correction;
         return true;
     }
@@ -82,7 +104,11 @@ namespace perlin::java::session::v189 {
         packet.body.U8(0);
         return emit(packet);
     }
-    bool Session::ReadMetadata(Reader& in, std::string_view, bool, bool, std::vector<Metadata>& out) const {
-        return java::ReadMetadata(in, out);
+    bool Session::ReadMetadata(Reader& in, const MetadataTarget& target, std::vector<ActorField>& out) const {
+        std::vector<Metadata> metadata;
+        if (!java::ReadMetadata(in, metadata))
+            return false;
+        out = ActorFields(metadata, kMetadata189, target);
+        return true;
     }
 }

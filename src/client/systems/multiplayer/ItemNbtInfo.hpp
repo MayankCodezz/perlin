@@ -1,7 +1,10 @@
 #pragma once
 
+#include "world/item/CrossbowState.hpp"
+#include "client/systems/hud/StoredItem.hpp"
 #include "client/systems/multiplayer/BookDocument.hpp"
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -16,14 +19,18 @@ namespace perlin {
         bool lockedInSlot = false;
         bool hasColor = false;
         int32_t color = 0;
+        std::optional<int64_t> mapId;
         std::string customName;
         std::string chargedItemName;
         int chargedItemCount = 0;
         std::vector<std::pair<int, int>> enchants;
         std::vector<std::pair<int, int>> activeEnchants;
         std::vector<std::string> lore;
+        std::vector<StoredItem> contents;
         std::vector<book::Page> bookPages;
         std::string bookTitle, bookAuthor;
+
+        CrossbowState Crossbow(bool registeredProjectile) const;
     };
 
     ItemNbtInfo ParseItemNbt(const std::vector<uint8_t>& bytes, bool readBook = false);

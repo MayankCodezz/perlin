@@ -1,11 +1,15 @@
 #pragma once
 #include "client/systems/text/FontProviderTables.hpp"
+
 #include <array>
-#include <memory>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace perlin::ui {
@@ -41,7 +45,7 @@ namespace perlin::ui {
         }
         bool AddTtf(const std::string& path);
 
-        void AddGlyphPage(uint32_t page, const std::vector<uint8_t>& rgba, int width, int height);
+        void AddGlyphPage(uint32_t page, std::vector<uint8_t> rgba, int width, int height);
         void ClearGlyphPages();
         void UnloadLevelResources();
         size_t TtfCount() const {
@@ -53,6 +57,12 @@ namespace perlin::ui {
         // centring with spaces), whatever glyph is drawn.
         static void SetJavaMetrics(bool on);
         static bool JavaMetrics();
+        void PreferUnicode(bool on) {
+            if (preferUnicode == on)
+                return;
+            preferUnicode = on;
+            ++revision;
+        }
         float Advance(uint32_t cp) const;
         float Width(std::string_view utf8, float scale = 1.0f, bool bold = false) const;
 
@@ -76,6 +86,12 @@ namespace perlin::ui {
             return revision;
         }
         bool DirtySince(uint32_t seen, int& x, int& y, int& w, int& h) const;
+        struct Area {
+            int x = 0, y = 0, w = 0, h = 0;
+            void Add(const Area& part);
+        };
+        // The pixels that changed among the fixed cells and among the glyph pages, unless that is forgotten.
+        std::optional<std::array<Area, 2>> DirtyAreas(uint32_t seen) const;
         bool Builtin() const {
             return builtin;
         }
@@ -92,6 +108,7 @@ namespace perlin::ui {
         std::vector<std::shared_ptr<TtfFont>> ttfs;
         std::vector<std::string> ttfPaths;
         struct HexGlyph {
+            uint32_t codepoint = 0;
             std::array<uint8_t, 32> rows{};
             bool wide = false;
         };
@@ -107,15 +124,20 @@ namespace perlin::ui {
         std::unordered_map<uint32_t, GlyphPage> glyphPages;
         const Glyph* FromGlyphPage(uint32_t cp) const;
         std::unordered_map<uint32_t, std::pair<uint16_t, uint16_t>> sheetChars;
-        std::unordered_map<uint32_t, HexGlyph> hex;
+        // Sorted by code point.
+        std::vector<HexGlyph> hex;
+        const HexGlyph* FindHex(uint32_t cp) const;
         std::string hexPath;
         std::unordered_map<uint32_t, Glyph> mapped;
         mutable std::unordered_map<uint32_t, Glyph> dyn;
+        // Fixed cells grow down from the base sheet. Resource-pack pages grow up from the bottom.
+        void ResetDynamicAtlas();
+        bool NextFixedCell(int& x, int& y) const;
+        const Glyph* CacheDoubleResolutionGlyph(uint32_t codepoint, int x, int y, Glyph& glyph) const;
         bool ReserveGlyphCell(int w, int h, int& x, int& y) const;
         mutable int glyphShelfX = 0, glyphShelfY = 0, glyphShelfHeight = 0, dynLimitY = 0;
         mutable int dynNext = 0;
         int dynY0 = 0;
-        mutable uint32_t dynVersion = 0;
         mutable std::vector<uint8_t> atlas;
         int atlasWidth = 0, atlasHeight = 0;
         std::vector<Glyph> glyphs;
@@ -123,8 +145,9 @@ namespace perlin::ui {
         mutable uint32_t version = 1;
         struct DirtyRect {
             uint32_t revision;
-            int x, y, w, h;
+            Area area;
         };
+        bool preferUnicode = false;
         mutable uint32_t revision = 0;
         mutable std::vector<DirtyRect> dirty;
         void Touch(int x, int y, int w, int h) const;

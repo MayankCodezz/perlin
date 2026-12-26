@@ -12,6 +12,7 @@
 #include "util/ThreadPool.hpp"
 #include "util/ReusableObjectPool.hpp"
 #include "world/level/Level.hpp"
+#include "world/level/lighting/LightRegistry.hpp"
 #include "world/level/chunk/ViewDistance.hpp"
 #include "client/systems/renderer/chunk/MeshDemandView.hpp"
 
@@ -30,12 +31,25 @@
 namespace perlin {
     class LevelRenderer {
     public:
-        LevelRenderer(RenderContext& context, const Options& options);
+        // Meshes chunks on `workers`, which it shares with the terrain of a local world.
+        LevelRenderer(RenderContext& context, const Options& options, ThreadPool& workers);
         ~LevelRenderer();
 
-        void Stop();
+        static unsigned MeshThreads();
 
-        void ReloadAssetsIfNeeded();
+        void Stop();
+        ThreadPool* LightingWorkers() const {
+            return workers.Size() ? &workers : nullptr;
+        }
+
+        void ReloadAssetsIfNeeded(bool worldRequested = true);
+        // The crosshair image was cut from a Java texture pack.
+        bool JavaCrosshair() const {
+            return javaCrosshair;
+        }
+        void DeferVanillaAssets() {
+            deferVanilla = true;
+        }
 
         void WaitAssetJob() {
             if (assetJob.valid())
@@ -51,6 +65,12 @@ namespace perlin {
 
         void SetFastBuild(bool fast) {
             fastBuild = fast;
+        }
+        // Smooth keeps frames short for a player. Unattended builds as much as it can each frame, and
+        // Export also waits for the workers, since a video frame has no deadline.
+        enum class BuildPace { Smooth, Unattended, Export };
+        void SetBuildPace(BuildPace next) {
+            pace = next;
         }
         bool ServerBlocksSettled();
         bool AssetsBusy() const;
@@ -99,6 +119,9 @@ namespace perlin {
         size_t MeshesInFlight() const {
             return inFlight.size();
         }
+        size_t PendingUploads() const {
+            return pendingUploads.size();
+        }
         size_t MaxMeshesInFlight() const {
             return maxInFlight;
         }
@@ -114,6 +137,9 @@ namespace perlin {
         size_t PendingChunkColumns() const {
             return wantKey.size() + inFlight.size();
         }
+        enum class NearbyTerrain { Drawn, Building, Missing };
+        // Building while a complete column near the camera is not drawn, Missing when none is in view.
+        NearbyTerrain TerrainNear(const Level& level, float camX, float camZ) const;
         void BenchmarkMeshing(Level& level, int rounds);
         void PrintLoadProfile() const;
         bool TexturesLoaded() const {
@@ -134,9 +160,14 @@ namespace perlin {
         std::chrono::steady_clock::time_point maintenanceDeadline{};
         double frameEma = 16.0;
         double uploadBudgetMs = 1.5;
+        BuildPace pace = BuildPace::Smooth;
+        size_t frameUploads = 0;
+        uint64_t frameUploadBytes = 0;
         // Learns how much upload work per frame this machine absorbs without spikes.
         StreamingPacer streamingPacer;
         bool uploadedLastFrame = false;
+        bool evictionPending = true;
+        bool dirtyDeferred = false;
         struct FillProbeState {
             std::chrono::steady_clock::time_point start{};
             int cx = 0, cz = 0;
@@ -174,15 +205,21 @@ namespace perlin {
         void ResetAll(Level& level);
         void ApplyDirty(Level& level);
         void Recompute(const ChunkPos& pos);
-        bool Ready(const ChunkPos& pos, uint64_t now) const;
+        bool UnderCamera(const ChunkPos& pos) const;
         void Schedule(Level& level, float camX, float camZ, const Frustum& frustum);
         void InvalidateMeshes(bool keepVisible = false);
         void RemeshWaiting();
         bool fastBuild = false;
         PosSet remeshOutstanding;
+        PosSet localBreaks;
         std::chrono::steady_clock::time_point lastCustomBuild{};
         std::chrono::steady_clock::time_point firstWaitAt;
-        void ConfigureLighting(const std::string& packDir);
+        struct LightingAssets {
+            std::string rules;
+            LightRegistry::BehaviorPack pack;
+        };
+        static LightingAssets ReadLighting(const std::string& packDir, const std::string& blocksDir);
+        void ConfigureLighting(LightingAssets assets);
         void LoadSkyTextures();
 
         uint32_t urgentTick = 0;
@@ -199,6 +236,7 @@ namespace perlin {
         }
 
         struct AssetLoad {
+            LightingAssets lighting;
             bool blocksOk = false, tintsOk = false;
             long long blocksMs = 0, tintsMs = 0;
         };
@@ -219,7 +257,7 @@ namespace perlin {
 
         bool AssetsCurrent() const;
 
-        std::unique_ptr<ThreadPool> meshPool;
+        ThreadPool& workers;
         std::unique_ptr<ReusableObjectPool<Tessellator>> meshObjects;
         size_t maxInFlight = 8;
         uint64_t uploadBytes = 8ull << 20;
@@ -239,11 +277,20 @@ namespace perlin {
         void KeepReuse(const ChunkPos& pos, std::shared_ptr<MeshReuse> reuse);
         void DropReuse(const ChunkPos* pos);
         PosMap<std::shared_ptr<std::atomic_bool>> inFlight;
+        // Mesh jobs that are queued or running on the worker pool. A job's
+        // token is released when its closure is destroyed, so dropped jobs
+        // also count down. Custom block building mutates the live library and
+        // may only run while this is zero.
+        std::shared_ptr<std::atomic<int>> meshJobsOutstanding = std::make_shared<std::atomic<int>>(0);
+        bool customBuildDraining = false;
         PosSet shown;
         PosMap<ChunkInfo> info;
         PosMap<uint64_t> meshKey;
+        // A rebuild after a setting changed has the key of the mesh that it replaces.
+        uint64_t meshVersion = 0;
         PosMap<std::vector<SpecialBlock>> specials;
-        PosMap<uint64_t> wantKey;
+        PosMap<MeshRequest> wantKey;
+        uint64_t queueWakeMs = 0;
         std::vector<DirtyChunk> drained;
         std::vector<ChunkPos> touchedPositions, farPositions;
         std::vector<Pending> queue;
@@ -256,12 +303,13 @@ namespace perlin {
         bool cullLeavesApplied = false;
         uint64_t meshFormatSeen = 0;
         int viewChunkX = 0, viewChunkZ = 0;
+        float viewX = 0.0f, viewZ = 0.0f;
         std::chrono::steady_clock::time_point lastEvict{};
         MeshDemandView demandView;
         void RefreshMeshDemand();
         void EvictFarMeshes(bool force = false);
         bool queueForce = true;
-        void RebuildQueue(float camX, float camZ, const Frustum& frustum);
+        void RebuildQueue(float camX, float camZ, const Frustum& frustum, uint64_t now);
         struct LoadProfile {
             size_t rebuilds = 0, submitted = 0, uploaded = 0;
             double rebuildMs = 0, uploadMs = 0;
@@ -272,6 +320,8 @@ namespace perlin {
 
         bool lightingConfigured = false;
         bool atlasUploaded = false;
+        bool firstAtlas = true;
+        bool deferVanilla = false;
         bool skyTexturesLoaded = false;
         sky::Set customSky;
         bool texturePackResolved = false;
@@ -281,7 +331,7 @@ namespace perlin {
         uint32_t serverPackGeneration = 0;
         bool serverPackGenerationKnown = false, serverPackReloadPending = false;
         std::chrono::steady_clock::time_point serverPacksChangedAt;
-        bool crosshairLoaded = false;
+        bool crosshairLoaded = false, javaCrosshair = false;
         bool tintsWereReady = false;
         int uploadedTiles = 0;
         std::chrono::steady_clock::time_point lastAssetAttempt;

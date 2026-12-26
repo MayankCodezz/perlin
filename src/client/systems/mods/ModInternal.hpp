@@ -2,32 +2,65 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "client/systems/mods/ModManager.hpp"
 #include "client/systems/mods/ModSupport.hpp"
 #include "util/JsonValue.hpp"
 #include "host/PluginCore.hpp"
+#include "host/PluginDependencies.hpp"
 #include "host/WasmRuntime.hpp"
 
 namespace perlin::mods {
     namespace fs = std::filesystem;
     using Clock = std::chrono::steady_clock;
 
+    inline constexpr uint32_t kMaxBatchCalls = 64;
+    inline constexpr uint32_t kMaxTaskInputBytes = 65536;
+    inline constexpr uint8_t kGrabMouse = 1;
+    inline constexpr uint8_t kGrabKeyboard = 2;
+
     inline thread_local const void* tlsPlugin = nullptr;
     inline constexpr const char* kRevoked = "plugin revoked";
+
+    // Where a manifest says the plugin is, kept until the file changes.
+    struct ManifestFile {
+        fs::path path;
+        fs::file_time_type stamp = fs::file_time_type::min();
+        uintmax_t size = 0;
+        bool settled = false; // a later change gets another time
+        std::vector<fs::path> mains;
+
+        bool Is(const ManifestFile& other) const {
+            return settled && path == other.path && stamp == other.stamp && size == other.size;
+        }
+    };
+
+    struct ModManager::FrameSnapshot {
+        struct Read {
+            abi::Status status = abi::Status::Unavailable;
+            abi::Writer data;
+        };
+        std::map<abi::Op, Read> reads;
+    };
 
     struct ModManager::Plugin {
         ModManager* owner = nullptr;
 
-        std::string name, path, storage, root, manifest, manifestText;
+        std::string name, path, storage, root, manifest, manifestText, manifestIcon, archive;
+        ManifestFile manifestFile;
+        PluginDescriptor descriptor;
         fs::file_time_type stamp = fs::file_time_type::min();
         uintmax_t size = 0;
         bool enabled = true;
+        std::optional<Clock::time_point> loadingSince;
         std::string error;
         int loads = 0;
         ModInfo meta;
@@ -63,6 +96,7 @@ namespace perlin::mods {
         std::atomic<bool> stuck{false};
         std::atomic<bool> revoked{false};
         AtomicSubscriptions subs;
+        std::atomic<uint32_t> lastEventId{0};
         std::atomic<double> lastEventMs{0};
         std::atomic<uint64_t> observedEvents{0}, observedEventNanos{0}, observedPeakNanos{0};
         std::atomic<bool> profileEnabled{false};
@@ -77,8 +111,11 @@ namespace perlin::mods {
             requestBytes = 0;
             responseBytes = 0;
         }
-        Clock::time_point lastFrameAt{};
+        Clock::time_point lastFrameAt{}, nextSlowLog{};
         float frameDtAccum = 0;
+        std::atomic<bool> asyncFrames{false};
+        bool lastWasTask = false;
+        uint64_t predictedCostNs = 50000;
         uint64_t serial = 0;
 
         std::thread thread;
@@ -90,10 +127,19 @@ namespace perlin::mods {
             abi::Event event = abi::Event::Tick;
             std::vector<uint8_t> payload;
             bool done = false;
+            bool prepared = false; // the module may call the game once the game waits for it
+            bool attended = false;
+            std::optional<Clock::time_point> inGameSince; // an event that the thread of the game runs itself
+            std::deque<abi::AsyncWork> tasks;
+            std::shared_ptr<const FrameSnapshot> snapshot;
+            Clock::time_point deadline{};
+            uint64_t cpuNs = 0;
+            double budgetMs = 0, elapsedMs = 0, cpuMs = 0;
             uint32_t flags = 0;
             std::string error;
         } job;
         std::vector<uint8_t> wasm;
+        bool withGame = false; // of the worker
         std::mutex gate;
 
         std::unique_ptr<WasmInstance> instance;

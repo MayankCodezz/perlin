@@ -1,11 +1,13 @@
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -13,8 +15,13 @@
 #include "util/JsonValue.hpp"
 
 namespace perlin::replay {
-    inline constexpr int kFormatVersion = 1;
+    // Version 2 holds the packets of a Java server. Bedrock recordings stay at version 1, so older
+    // builds can still open them.
+    inline constexpr int kFormatVersion = 2;
+    inline constexpr int kBedrockFormatVersion = 1;
     inline constexpr const char* kExtension = ".perlinreplay";
+    // The terrain that chunk packets only name by hash, in the format of the chunk cache.
+    inline constexpr const char* kBlobFile = "blobs.bin";
 
     enum class Dir : uint8_t { ToClient = 0, ToServer = 1, Snapshot = 2 };
 
@@ -23,6 +30,19 @@ namespace perlin::replay {
         uint32_t timeMs = 0;
         uint32_t id = 0;
         std::vector<uint8_t> body;
+    };
+
+    // A record that is still part of its chunk.
+    struct RecordView {
+        RecordView() = default;
+        RecordView(Dir dir, uint32_t timeMs, uint32_t id, std::span<const uint8_t> body)
+            : dir(dir), timeMs(timeMs), id(id), body(body) {}
+        RecordView(const Record& record) : RecordView(record.dir, record.timeMs, record.id, record.body) {}
+
+        Dir dir = Dir::ToClient;
+        uint32_t timeMs = 0;
+        uint32_t id = 0;
+        std::span<const uint8_t> body;
     };
 
     struct Marker {
@@ -43,8 +63,9 @@ namespace perlin::replay {
     };
 
     struct Metadata {
-        int version = kFormatVersion;
+        int version = kBedrockFormatVersion;
         std::string name, server, gameVersion, playerName, perlinVersion;
+        std::string playerUuid; // Java only
         int protocol = 0;
         int64_t createdUnix = 0;
         uint32_t durationMs = 0;
@@ -54,18 +75,36 @@ namespace perlin::replay {
         std::vector<Marker> markers;
         json::Value ToJson() const;
         static bool FromJson(const json::Value& j, Metadata& out, std::string& error);
+        bool Java() const {
+            return version >= 2;
+        }
     };
 
-    void EncodeRecord(const Record& r, std::vector<uint8_t>& out);
-    size_t DecodeRecord(const uint8_t* data, size_t size, Record& out);
+    void EncodeRecord(Dir dir, uint32_t timeMs, uint32_t id, std::span<const uint8_t> body,
+                      std::vector<uint8_t>& out);
+    size_t DecodeRecord(const uint8_t* data, size_t size, RecordView& out);
 
     bool IsHandshakePacket(uint32_t id);
+
+    using SnapshotSink = std::function<void(uint32_t id, std::span<const uint8_t> body)>;
+
+    // Follows the packets of a session, so that a recording can start and a seek can resume from its
+    // state at that moment.
+    class SessionCache {
+    public:
+        virtual ~SessionCache() = default;
+        // Whether a replay has any use for the packet.
+        virtual bool Keeps(Dir dir, uint32_t id) const = 0;
+        virtual void OnPacket(Dir dir, uint32_t id, const std::vector<uint8_t>& body) = 0;
+        virtual void Snapshot(const SnapshotSink& sink) const = 0;
+    };
 
     class StateCache {
     public:
         void Reset();
         void OnToClient(uint32_t id, const std::vector<uint8_t>& body);
-        std::vector<Record> Snapshot() const;
+        void OnToServer(uint32_t id, const std::vector<uint8_t>& body);
+        void Snapshot(const SnapshotSink& sink) const;
         size_t Bytes() const;
 
     private:
@@ -80,7 +119,9 @@ namespace perlin::replay {
         bool joined = false;
         size_t chunkBytes = 0, joinBytes = 0, listBytes = 0;
         std::vector<Entry> join;
-        std::map<std::tuple<uint32_t, uint64_t, uint64_t, uint64_t>, Entry> chunks;
+        using ChunkKey = std::tuple<uint32_t, uint64_t, uint64_t, uint64_t>;
+        std::map<ChunkKey, Entry> chunks;
+        std::map<uint64_t, ChunkKey> chunkAges; // by the sequence of the entry
         std::deque<Entry> blockUpdates;
         std::deque<Entry> playerLists;
         std::map<uint64_t, Entry> entities;
@@ -93,10 +134,9 @@ namespace perlin::replay {
     class Recorder {
     public:
         ~Recorder();
-        using SnapshotProvider = std::function<std::vector<Record>()>;
-        bool Start(const std::string& workDir, Metadata meta, const std::vector<Record>& snapshot,
-                   std::string& error, SnapshotProvider provider = nullptr, uint32_t periodicMs = 0,
-                   size_t maxSnapshotBytes = 0);
+        using SnapshotProvider = std::function<void(const SnapshotSink&)>;
+        bool Start(const std::string& workDir, Metadata meta, SnapshotProvider provider, std::string& error,
+                   uint32_t periodicMs = 0, size_t maxSnapshotBytes = 0);
         void Push(Dir dir, uint32_t id, const std::vector<uint8_t>& body, bool preserveInjected = false);
         void AddMarker(const std::string& name);
         bool Stop(const std::string& outPath, const std::vector<uint8_t>& thumbnailPng, std::string& error);
@@ -113,19 +153,33 @@ namespace perlin::replay {
 
     private:
         void FlushLocked();
+        void WriteBufferLocked();
+        void WriteSnapshotLocked(Dir direction, uint32_t timeMs);
         mutable std::mutex mutex;
         bool active = false;
         std::string dir;
         Metadata meta;
         std::vector<uint8_t> buffer;
+        struct CloseFile {
+            void operator()(std::FILE* file) const {
+                std::fclose(file);
+            }
+        };
+        std::unique_ptr<std::FILE, CloseFile> chunkFile;
         uint32_t bufferStartMs = 0, lastMs = 0, bufferRecords = 0;
-        int64_t startTick = 0;
+        int64_t startedAtMs = 0;
         uint64_t bytesTotal = 0;
         std::vector<ChunkInfo> chunkInfos;
         SnapshotProvider provider;
         uint32_t periodicMs = 0, nextSnapshotMs = 0;
         size_t maxSnapshotBytes = 0;
         bool nextChunkSnapshot = false;
+    };
+
+    // A file unpacked from a replay.
+    struct ArchiveFile {
+        std::shared_ptr<const uint8_t> data;
+        size_t size = 0;
     };
 
     class Reader {
@@ -136,8 +190,10 @@ namespace perlin::replay {
         const Metadata& Meta() const {
             return meta;
         }
-        bool LoadChunk(size_t index, std::vector<Record>& out, std::string& error);
+        // The records of the chunk follow each other in the file, all of them complete.
+        bool LoadChunk(size_t index, ArchiveFile& out, std::string& error);
         std::string ReadFile(const std::string& name);
+        bool ExtractFile(const std::string& name, const std::string& diskPath);
         const std::string& Path() const {
             return path;
         }

@@ -1,4 +1,4 @@
-#include "client/platform/sdl/AppPlatform_SDL.hpp"
+#include "client/platform/sdl/SdlAppPlatform.hpp"
 #include "util/Log.hpp"
 
 #include <SDL3/SDL.h>
@@ -56,6 +56,7 @@ void AppPlatform_SDL::RenewRenderSurface() {
     if (!surfaceClass) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
+        wc.style = CS_OWNDC;
         wc.lpfnWndProc = RenderSurfaceProc;
         wc.hInstance = instance;
         wc.lpszClassName = L"PerlinRenderSurface";

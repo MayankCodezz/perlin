@@ -1,35 +1,43 @@
 #pragma once
-#include "client/systems/model/HudState.hpp"
-#include "util/Env.hpp"
+#include "client/systems/hud/HudState.hpp"
+#include "world/item/Items.hpp"
 
-#include <string>
+#include <string_view>
 
 namespace perlin::offhand {
-    inline std::string Bare(const std::string& n) {
-        return n.starts_with("minecraft:") ? n.substr(10) : n;
-    }
-
     inline bool Weapon(const ui::HudItem& item) {
-        const std::string n = Bare(item.name);
-        return n.ends_with("_sword") || n.ends_with("_axe") || n.ends_with("_spear") || n == "mace" ||
-               n == "trident";
+        using enum items::ToolKind;
+        const auto kind = items::toolKind(item.name);
+        return kind == Sword || kind == Axe || kind == Spear || kind == Mace || kind == Trident;
     }
 
-    inline bool MainIdle(const ui::HudItem& main) {
-        const std::string n = Bare(main.name);
-        return main.Empty() || n.ends_with("_sword") || n.ends_with("_pickaxe") || n.ends_with("_spear") ||
-               n == "mace";
+    inline bool MainIdle(std::string_view item, std::string_view target = {}) {
+        if (item.empty() || item == "minecraft:air")
+            return true;
+        const auto& definition = items::find(item);
+        if (definition.tool == items::ToolKind::Axe)
+            return !(target.ends_with("_log") || target.ends_with("_wood") || target.ends_with("_stem") ||
+                     target.ends_with("_hyphae") || target.contains("copper") || target.contains("bamboo"));
+        if (definition.tool == items::ToolKind::Shovel || definition.tool == items::ToolKind::Hoe)
+            return !(target.contains("dirt") || target.contains("grass") || target.contains("campfire") ||
+                     target.contains("podzol") || target.contains("mycelium") || target.contains("rooted"));
+        return definition.yieldsToOffhand;
     }
 
-    inline bool UseOffhand(const ui::HudItem& main, const ui::HudItem& off) {
-        return OffhandExperiment() && !off.Empty() && MainIdle(main);
+    inline bool MainIdle(const ui::HudItem& main, std::string_view target = {}) {
+        return main.Empty() || (main.blockRuntimeId == 0 && MainIdle(main.name, target));
     }
 
-    inline bool AttackOffhand(const ui::HudItem& main, const ui::HudItem& off) {
-        return OffhandExperiment() && main.Empty() && Weapon(off);
+    inline bool UseOffhand(const ui::HudItem& main, const ui::HudItem& off, bool parity,
+                           std::string_view target = {}) {
+        return parity && !off.Empty() && MainIdle(main, target);
     }
 
-    inline const ui::HudItem& UseItem(const ui::HudItem& main, const ui::HudItem& off) {
-        return UseOffhand(main, off) ? off : main;
+    inline bool AttackOffhand(const ui::HudItem& main, const ui::HudItem& off, bool parity) {
+        return parity && main.Empty() && Weapon(off);
+    }
+
+    inline const ui::HudItem& UseItem(const ui::HudItem& main, const ui::HudItem& off, bool parity) {
+        return UseOffhand(main, off, parity) ? off : main;
     }
 }

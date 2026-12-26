@@ -17,12 +17,15 @@
 #include "network/java/JavaConnection.hpp"
 #include "network/java/JavaSrv.hpp"
 #include "network/java/JavaWire.hpp"
+#include <charconv>
 #include "network/java/1.12.2/Java1122Wire.hpp"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/x509.h>
 #include <openssl/rsa.h>
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <optional>
 #include <span>
 
@@ -75,35 +78,52 @@ namespace perlin::java {
 #endif
     }
     struct Connection::Cipher {
+        static constexpr size_t kBlock = 16, kRun = 256;
         EVP_CIPHER_CTX* enc = EVP_CIPHER_CTX_new();
         EVP_CIPHER_CTX* dec = EVP_CIPHER_CTX_new();
+        std::array<uint8_t, kBlock> received{};
         ~Cipher() {
             EVP_CIPHER_CTX_free(enc);
             EVP_CIPHER_CTX_free(dec);
         }
-        bool Init(const std::array<uint8_t, 16>& key) {
+        bool Init(const std::array<uint8_t, kBlock>& key) {
+            received = key;
             return enc && dec &&
                    EVP_EncryptInit_ex(enc, EVP_aes_128_cfb8(), nullptr, key.data(), key.data()) == 1 &&
-                   EVP_DecryptInit_ex(dec, EVP_aes_128_cfb8(), nullptr, key.data(), key.data()) == 1;
+                   EVP_EncryptInit_ex(dec, EVP_aes_128_ecb(), nullptr, key.data(), nullptr) == 1 &&
+                   EVP_CIPHER_CTX_set_padding(dec, 0) == 1;
         }
         bool Encrypt(Bytes& data) {
-            return Apply(enc, data, true);
-        }
-        bool Decrypt(Bytes& data) {
-            return Apply(dec, data, false);
-        }
-        static bool Apply(EVP_CIPHER_CTX* ctx, Bytes& data, bool encrypt) {
             if (data.empty())
                 return true;
             int n = 0;
-            Bytes out(data.size() + 16);
-            if ((encrypt ? EVP_EncryptUpdate(ctx, out.data(), &n, data.data(), static_cast<int>(data.size()))
-                         : EVP_DecryptUpdate(ctx, out.data(), &n, data.data(),
-                                             static_cast<int>(data.size()))) != 1 ||
+            Bytes out(data.size() + kBlock);
+            if (EVP_EncryptUpdate(enc, out.data(), &n, data.data(), static_cast<int>(data.size())) != 1 ||
                 static_cast<size_t>(n) != data.size())
                 return false;
             out.resize(n);
             data.swap(out);
+            return true;
+        }
+        // CFB8 masks each byte with the encrypted 16 bytes before it, and a receiver knows them all.
+        bool Decrypt(Bytes& data) {
+            std::array<uint8_t, kBlock + kRun> window;
+            std::array<uint8_t, kRun * kBlock> blocks;
+            for (size_t at = 0; at < data.size(); at += kRun) {
+                const size_t count = std::min(kRun, data.size() - at);
+                std::copy_n(received.data(), kBlock, window.data());
+                std::copy_n(data.data() + at, count, window.data() + kBlock);
+                for (size_t i = 0; i < count; ++i)
+                    std::memcpy(blocks.data() + i * kBlock, window.data() + i, kBlock);
+                const int size = static_cast<int>(count * kBlock);
+                int written = 0;
+                if (EVP_EncryptUpdate(dec, blocks.data(), &written, blocks.data(), size) != 1 ||
+                    written != size)
+                    return false;
+                for (size_t i = 0; i < count; ++i)
+                    data[at + i] ^= blocks[i * kBlock];
+                std::copy_n(window.data() + count, kBlock, received.data());
+            }
             return true;
         }
     };
@@ -112,10 +132,15 @@ namespace perlin::java {
         Close();
     }
     bool Connection::Open(std::string h, uint16_t p, std::string name, Authorize auth, bool status,
-                          Version requestedVersion) {
+                          Version requestedVersion, std::string profileId) {
         if (state != State::Closed || !FindVersion(requestedVersion) || h.empty() || !p ||
             (!status && !ValidUsername(name)))
             return false;
+
+        inBundle = false;
+        bundleBytes = 0;
+        bundle.clear();
+        profile = std::move(profileId);
         error.clear();
         version = requestedVersion;
         cipher.reset();
@@ -166,17 +191,59 @@ namespace perlin::java {
         state = State::Closed;
         socket.CloseAll();
     }
+
+    static bool ValidateModernLogin(uint32_t id, std::span<const uint8_t> body) {
+        Reader in{body};
+        if (id == 0) {
+            if (!ValidUsername(in.String(64)))
+                return false;
+
+            if (in.U8())
+                in.Raw(16);
+        } else if (id == 2) {
+            in.Var();
+            if (in.U8())
+                return false;
+        } else {
+            return id == 1 && ValidateServerboundLogin(id, body);
+        }
+
+        return in.ok && !in.Remaining();
+    }
+
     bool Connection::SendFrame(uint32_t id, std::span<const uint8_t> body) {
-        const auto phase = state.load();
-        const bool valid = phase == State::Opening  ? ValidateHandshake(id, body, version)
-                           : phase == State::Login  ? ValidateServerboundLogin(id, body)
-                           : phase == State::Status ? ValidateStatus(id, body, false)
-                           : phase == State::Play
-                               ? (version == Version::Release1122 ? v1122::ValidateServerbound(id, body)
-                                                                  : ValidateServerboundPlay(id, body))
-                               : false;
+        bool valid = false;
+        switch (state.load()) {
+        case State::Opening:
+            valid = ValidateHandshake(id, body, version);
+            break;
+
+        case State::Login:
+            valid = version == Version::Release1201 ? ValidateModernLogin(id, body)
+                                                    : ValidateServerboundLogin(id, body);
+            break;
+
+        case State::Status:
+            valid = ValidateStatus(id, body, false);
+            break;
+
+        case State::Play:
+            if (version == Version::Release1201)
+                valid = RegisteredPlay(version, id, false);
+            else if (version == Version::Release1122)
+                valid = v1122::ValidateServerbound(id, body);
+            else
+                valid = ValidateServerboundPlay(id, body);
+            break;
+
+        default:
+            return false;
+        }
+
         if (!valid)
             return false;
+        if (sink)
+            return sink(id, body);
         Bytes frame = Frame(id, body, compression);
         if (frame.empty())
             return false;
@@ -189,7 +256,21 @@ namespace perlin::java {
         ++txPackets;
         return true;
     }
+    void Connection::OpenReplay(Version replayVersion, std::string name, std::string playerUuid,
+                                Sink destination) {
+        replay = true;
+        sink = std::move(destination);
+        version = replayVersion;
+        username = std::move(name);
+        uuid = std::move(playerUuid);
+        state = State::Play;
+    }
+
     bool Connection::Send(uint32_t id, std::span<const uint8_t> body) {
+        if (replay && sink)
+            return SendFrame(id, body);
+        if (replay)
+            return true;
         std::lock_guard lock(sendMutex);
         return SendFrame(id, body);
     }
@@ -205,6 +286,21 @@ namespace perlin::java {
         Writer login;
         if (!statusOnly)
             login.String(username);
+        if (!statusOnly && version == Version::Release1201) {
+            std::erase(profile, '-');
+            login.U8(!profile.empty());
+            if (!profile.empty()) {
+                if (profile.size() != 32)
+                    return false;
+                for (size_t i = 0; i < 32; i += 2) {
+                    unsigned byte = 0;
+                    auto end = profile.data() + i + 2;
+                    if (std::from_chars(end - 2, end, byte, 16).ptr != end)
+                        return false;
+                    login.U8(byte);
+                }
+            }
+        }
         return Send(0, login.bytes);
     }
     bool Connection::Encryption(Reader& in) {
@@ -275,8 +371,30 @@ namespace perlin::java {
                 return false;
             return Encryption(in);
         case 2: { // S02: readStringFromBuffer(36) parsed by UUID.fromString, then any name of up to 16 characters.
-            auto idText = in.String(36 * 4);
+            std::string idText;
+            if (version == Version::Release1201) {
+                static constexpr char hex[] = "0123456789abcdef";
+                for (auto b : in.Raw(16)) {
+                    if (idText.size() == 8 || idText.size() == 13 || idText.size() == 18 ||
+                        idText.size() == 23)
+                        idText += '-';
+                    idText += hex[b >> 4];
+                    idText += hex[b & 15];
+                }
+            } else
+                idText = in.String(36 * 4);
             auto name = in.String(16 * 4);
+            if (version == Version::Release1201) {
+                auto count = in.Var();
+                if (count > in.Remaining() / 3)
+                    return false;
+                while (count-- && in.ok) {
+                    in.String();
+                    in.String();
+                    if (in.U8())
+                        in.String();
+                }
+            }
             if (!in.ok || in.Remaining() || !LooseUuid(idText) || Utf16Length(name) > 16)
                 return false;
             uuid = std::move(idText);
@@ -286,6 +404,16 @@ namespace perlin::java {
         }
         case 3: {
             return SetCompression(in);
+        }
+        case 4: {
+            if (version != Version::Release1201)
+                return false;
+            Writer response;
+            response.Var(in.Var());
+            in.String();
+            in.Raw(in.Remaining());
+            response.U8(0);
+            return in.ok && Send(2, response.bytes);
         }
         default:
             return false;
@@ -299,9 +427,45 @@ namespace perlin::java {
         compression = threshold < 0 ? -1 : threshold;
         return true;
     }
+    bool Connection::HandleModernPlay(uint32_t id, Reader& in, const Receive& receive) {
+        if (!receive || id > 0x6e)
+            return false;
+
+        if (id == 0x00) {
+            if (in.Remaining())
+                return false;
+
+            inBundle = !inBundle;
+            if (inBundle)
+                return true;
+
+            auto batch = std::move(bundle);
+            bundle.clear();
+            bundleBytes = 0;
+            for (const auto& [type, bytes] : batch) {
+                Reader body{bytes};
+                if (!receive(type, body) || !body.ok || body.Remaining())
+                    return false;
+            }
+
+            return true;
+        }
+
+        if (!inBundle)
+            return receive(id, in);
+
+        if (bundle.size() >= 4096 || in.Remaining() > kMaxPacket - bundleBytes)
+            return false;
+
+        const auto body = in.Raw(in.Remaining());
+        bundleBytes += body.size();
+        bundle.emplace_back(id, Bytes(body.begin(), body.end()));
+        return in.ok;
+    }
+
     void Connection::Poll(const Receive& receive) {
         auto s = state.load();
-        if (s == State::Closed || s == State::Failed)
+        if (replay || s == State::Closed || s == State::Failed)
             return;
         if (s != State::Play && std::chrono::steady_clock::now() > deadline) {
             Fail("Java connection timed out");
@@ -359,6 +523,8 @@ namespace perlin::java {
                 bool good = false;
                 if (packetState == State::Login)
                     good = HandleLogin(id, in);
+                else if (packetState == State::Play && version == Version::Release1201)
+                    good = HandleModernPlay(id, in, receive);
                 else if (packetState == State::Play && version == Version::Release189 && id == 0x46)
                     good = SetCompression(in);
                 else if ((packetState == State::Play && RegisteredPlay(version, id, true)) ||

@@ -1,18 +1,18 @@
-#include "client/systems/multiplayer/GameSession.hpp"
-#include "client/systems/multiplayer/java/1.8.9/Session.hpp"
-#include "client/systems/multiplayer/java/1.12.2/Session.hpp"
+#include "world/level/GameMode.hpp"
+#include "client/systems/multiplayer/java/GameSession.hpp"
+#include "client/systems/multiplayer/java/VersionActions.hpp"
 #include "network/java/JavaMovement.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <mutex>
+#include <utility>
 
 namespace perlin {
     java::PlayerActions::PlayerActions(GameSession& owner) : game(owner) {}
 
     bool java::PlayerActions::SendAbilities(bool fly) {
-        auto& player = game.playerState;
+        auto& player = game.Player();
 
         const bool next = fly && player.mayFly;
         java::Writer p;
@@ -32,11 +32,11 @@ namespace perlin {
     // entity) the C03 family chosen by onUpdateWalkingPlayer. Abilities are sent from
     // onLivingUpdate, which runs before either.
     bool java::PlayerActions::SendMove(const movement::MoveInput& input) {
-        auto& play = game.javaPlay;
-        auto& motion = game.motionState;
+        auto& motion = game.Movement();
         auto& packets = game.javaPackets;
+        auto& play = game.javaPlay;
 
-        if (!game.loadProgress.Initialized())
+        if (!game.Loading().Initialized() && !play.awaitingSpawn)
             return false;
         java::PositionLook next;
         next.position = input.javaPosition.value_or(
@@ -56,51 +56,35 @@ namespace perlin {
         }
         // The client's own position is what relative S08 teleports are added to.
         play.position = next.position;
-        game.SetPose(input.position[0], input.position[1], input.position[2], input.yaw, input.pitch);
+        play.eyeHeight = input.eyeHeight;
+        play.collisionPose = input.javaCollisionPose;
+
+        game.Movement().SetPose(input.position[0], input.position[1], input.position[2], input.yaw,
+                                input.pitch);
         motion.pose.onGround = input.onGround;
+        // Java only reports what changed, so a replay gets the whole pose every tick.
+        const auto pose = recording::EncodePose(input.position[0], input.position[1] + kPlayerEyeHeight,
+                                                input.position[2], input.yaw, input.pitch);
+        packets.Record(recording::Outgoing, recording::kPoseRecord, pose);
         if (input.javaRiding) {
-            const auto& vehicle = input.javaVehicle;
-            const bool controlled = game.IsJava1122() && vehicle && motion.ridingDriver.load() &&
-                                    uint64_t(motion.ridingUid.load()) == vehicle->runtime;
-            if (controlled) {
-                if (!java::ValidPositionLook({vehicle->position, vehicle->yaw, vehicle->pitch}) ||
-                    !packets.Send1122(java::v1122::BoatPaddles(vehicle->paddles[0], vehicle->paddles[1])))
-                    return false;
-            }
-            java::Writer look;
-            java::WriteLook(look, next.yaw, next.pitch, input.onGround);
-            if (!packets.Send(0x05, look))
-                return false;
-            java::Writer steer;
-            java::WriteSteer(steer, input.javaStrafe, input.javaForward, input.javaJump, input.javaSneak);
-            if (!packets.Send(0x0c, steer))
-                return false;
-            if (controlled && !packets.Send1122(java::v1122::VehiclePosition(
-                                  {vehicle->position, vehicle->yaw, vehicle->pitch})))
+            if (!(this->*play.actions->ride)(input))
                 return false;
             ++motion.authTick;
             ++motion.movePacketsSent;
             return true;
         }
-        auto action = [&](uint32_t kind) {
-            java::Writer p;
-            p.Var(static_cast<uint32_t>(game.motionState.runtimeId));
-            p.Var(kind);
-            p.Var(0);
-            return game.javaPackets.Send(0x0b, p);
-        };
         const bool sprint = has(20) || has(25), sneak = has(8) || has(27);
         if (sprint != play.sentSprint) {
-            if (!action(sprint ? 3 : 4))
+            if (!SendCommand(sprint ? 3 : 4))
                 return false;
             play.sentSprint = sprint;
         }
         if (sneak != play.sentSneak) {
-            if (!action(sneak ? 0 : 1))
+            if (!SendCommand(sneak ? 0 : 1))
                 return false;
             play.sentSneak = sneak;
         }
-        if (play.cameraEntity.load())
+        if (play.cameraEntity)
             return true; // isCurrentViewEntity() is false while spectating another entity.
         bool emitted = false;
         if (!game.javaSession || !game.javaSession->SendMovement(next, input.onGround, emitted))
@@ -114,6 +98,32 @@ namespace perlin {
         return true;
     }
 
+    bool java::PlayerActions::SendCommand(uint32_t action, uint32_t data) {
+        java::Writer p;
+        p.Var(static_cast<uint32_t>(game.Movement().runtimeId));
+        p.Var(action);
+        p.Var(data);
+        return game.javaPackets.Send(0x0b, p);
+    }
+
+    const movement::MoveInput::JavaVehiclePose*
+    java::PlayerActions::SteeredVehicle(const movement::MoveInput& input) const {
+        const auto& motion = game.Movement();
+        const auto& vehicle = input.javaVehicle;
+        const bool steered = vehicle && motion.ridingDriver && uint64_t(motion.ridingUid) == vehicle->runtime;
+        return steered ? &*vehicle : nullptr;
+    }
+
+    bool java::PlayerActions::SendRiderInput(const movement::MoveInput& input) {
+        java::Writer look;
+        java::WriteLook(look, input.yaw, input.pitch, input.onGround);
+        if (!game.javaPackets.Send(0x05, look))
+            return false;
+        java::Writer steer;
+        java::WriteSteer(steer, input.javaStrafe, input.javaForward, input.javaJump, input.javaSneak);
+        return game.javaPackets.Send(0x0c, steer);
+    }
+
     // Bedrock-style break actions used by shared code paths: start, abort and finish.
     bool java::PlayerActions::SendBreakAction(uint32_t action, int x, int y, int z, int face) {
         if (action == 18 || action == 26 || action == 27)
@@ -124,7 +134,7 @@ namespace perlin {
     }
 
     bool java::PlayerActions::SendDigging(int action, int x, int y, int z, int face) {
-        if (action < 0 || action > (game.IsJava1122() ? 6 : 5) || face < 0 || face > 5)
+        if (action < 0 || action > game.javaSession->Rules().lastDigAction || face < 0 || face > 5)
             return false;
         java::Writer p;
         p.U8(static_cast<uint8_t>(action));
@@ -137,10 +147,7 @@ namespace perlin {
     // from the slot last reported, including after the server moved the selection with S09.
     void java::PlayerActions::SyncHeldItem() {
         int selected;
-        {
-            std::lock_guard lock(game.statusMutex);
-            selected = std::clamp(game.inventory.selected, 0, 8);
-        }
+        selected = std::clamp(game.Carried().inventory.selected, 0, 8);
         if (selected == game.javaPlay.sentHeldSlot)
             return;
         java::Writer p;
@@ -153,55 +160,50 @@ namespace perlin {
     void java::PlayerActions::BeginTick() {
         auto& play = game.javaPlay;
 
-        if (!game.IsJava() || !play.Transport() ||
+        if (game.gameEdition() == SessionEdition::Bedrock || !play.Transport() ||
             play.Transport()->GetState() != java::Connection::State::Play)
             return;
         SyncHeldItem();
-        if (play.joined && std::clamp(game.loadProgress.chunkRadius, 2, 16) != play.sentViewDistance)
+        if (play.joined && std::clamp(game.Loading().chunkRadius, 2, 16) != play.sentViewDistance)
             SendClientSettings();
     }
 
     void java::PlayerActions::TickAttackCooldown() {
-        if (!game.IsJava1122())
-            return;
         const auto held = game.javaInventory.HeldStack();
-        std::lock_guard lock(game.playerState.attrMutex);
         game.javaPlay.attackCooldown.Tick(held);
     }
 
     void java::PlayerActions::ResetAttackCooldown() {
-        if (!game.IsJava1122())
-            return;
-        std::lock_guard lock(game.playerState.attrMutex);
-        game.javaPlay.attackCooldown.Reset();
+        game.javaPlay.attackCooldown.ticks = 0;
     }
 
     bool java::PlayerActions::SprintAttackBonus() const {
-        if (!game.IsJava1122())
-            return true;
-        std::lock_guard lock(game.playerState.attrMutex);
-        return game.javaPlay.attackCooldown.SprintBonus();
+        return AttackStrength(0.5f) > 0.9f;
     }
 
-    float java::PlayerActions::AttackStrength(float partial) const {
-        if (!game.IsJava1122())
+    float java::PlayerActions::AttackStrength(float partial, bool* slowAttack) const {
+        if (!game.Rules().attackCooldown) {
+            if (slowAttack)
+                *slowAttack = false;
             return 1.0f;
-        std::lock_guard lock(game.playerState.attrMutex);
-        return game.javaPlay.attackCooldown.Strength(partial);
+        }
+
+        const auto& cooldown = game.javaPlay.attackCooldown;
+        if (slowAttack)
+            *slowAttack = cooldown.speed > 0 && cooldown.Period() > 5.f;
+
+        return cooldown.Strength(partial);
     }
 
     size_t java::PlayerActions::AttachedRocketCount() const {
-        if (!game.IsJava1122())
-            return 0;
-        std::lock_guard lock(game.worldExtraMutex);
         return game.javaPlay.attachedRockets.size();
     }
 
     // GameSettings.sendSettingsToServer: sent on join and when the options change.
     void java::PlayerActions::SendClientSettings() {
-        const int distance = std::clamp(game.loadProgress.chunkRadius, 2, 16);
+        const int distance = std::clamp(game.Loading().chunkRadius, 2, 16);
         java::Writer settings;
-        settings.String("en_US");
+        settings.String(game.javaSession->Rules().locale);
         settings.U8(static_cast<uint8_t>(distance));
         settings.U8(0);
         settings.U8(1);
@@ -221,39 +223,35 @@ namespace perlin {
     bool java::PlayerActions::SendInteractAt(uint64_t target, float x, float y, float z, bool offhand) {
         SyncHeldItem();
         const std::array<float, 3> point{x, y, z};
-        return game.javaSession && game.javaSession->SendNative(game.javaSession->EncodeInteract(
-                                       static_cast<uint32_t>(target), offhand, point));
+        return game.javaSession &&
+               game.javaSession->SendNative(game.javaSession->EncodeInteract(
+                   static_cast<uint32_t>(target), offhand, point, game.javaPlay.sentSneak));
     }
 
     bool java::PlayerActions::SendInteract(uint64_t target, bool offhand) {
         SyncHeldItem();
-        return game.javaSession && game.javaSession->SendNative(game.javaSession->EncodeInteract(
-                                       static_cast<uint32_t>(target), offhand, std::nullopt));
-    }
-
-    bool java::PlayerActions::SendUse(const std::optional<java::session::BlockHit>& hit, bool offhand) {
-        SyncHeldItem();
-        if (!game.javaSession)
-            return false;
-        if (game.IsJava1122())
-            return game.javaSession->SendNative(java::session::v1122::EncodeUse(hit, offhand));
-
-        java::session::Packet packet;
-        {
-            std::lock_guard lock(game.statusMutex);
-            const auto& held = game.javaPlay.inventory.player[36 + std::clamp(game.inventory.selected, 0, 8)];
-            packet = java::session::v189::EncodeUse(hit, held);
-        }
-        return game.javaSession->SendNative(packet);
+        return game.javaSession &&
+               game.javaSession->SendNative(game.javaSession->EncodeInteract(
+                   static_cast<uint32_t>(target), offhand, std::nullopt, game.javaPlay.sentSneak));
     }
 
     bool java::PlayerActions::SendBlockPlacement(int x, int y, int z, int face, float hitX, float hitY,
                                                  float hitZ, bool offhand) {
-        return SendUse(java::session::BlockHit{x, y, z, face, {hitX, hitY, hitZ}}, offhand);
+        SyncHeldItem();
+        const java::session::BlockHit hit{x, y, z, face, {hitX, hitY, hitZ}};
+        return game.javaPlay.Transport() && (this->*game.javaPlay.actions->use)(hit, offhand);
     }
 
-    bool java::PlayerActions::SendUseItem(bool offhand) {
-        return SendUse(std::nullopt, offhand);
+    bool java::PlayerActions::SendUseItem(bool offhand, std::optional<java::PositionLook> current) {
+        if (!game.javaPlay.Transport())
+            return false;
+
+        SyncHeldItem();
+        return (this->*game.javaPlay.actions->useInAir)(offhand, current);
+    }
+
+    bool java::PlayerActions::UseWithoutTarget(bool offhand, std::optional<java::PositionLook>) {
+        return (this->*game.javaPlay.actions->use)(std::nullopt, offhand);
     }
 
     bool java::PlayerActions::SendSwingArm(const char*) {
@@ -261,6 +259,9 @@ namespace perlin {
     }
 
     bool java::PlayerActions::SendSwing(bool offhand) {
+        constexpr uint32_t swing = 0x0a;
+        const uint8_t hand = offhand ? 1 : 0;
+        game.javaPackets.Record(recording::Outgoing, swing, {&hand, 1});
         return game.javaSession && game.javaSession->SendNative(game.javaSession->EncodeSwing(offhand));
     }
 
@@ -271,35 +272,23 @@ namespace perlin {
     }
 
     bool java::PlayerActions::SendStartElytra() {
-        if (!game.IsJava1122())
-            return false;
-        java::Writer p;
-        p.Var(static_cast<uint32_t>(game.motionState.runtimeId));
-        p.Var(8); // START_FALL_FLYING
-        p.Var(0);
-        return game.javaPackets.Send(0x0b, p);
+        constexpr uint32_t startFallFlying = 8;
+        return game.javaSession->Rules().elytra && SendCommand(startFallFlying);
     }
 
     bool java::PlayerActions::SendHorseJump(int power) {
-        java::Writer p;
-        p.Var(static_cast<uint32_t>(game.motionState.runtimeId));
-        p.Var(5);
-        p.Var(static_cast<uint32_t>(power));
-        return game.javaPackets.Send(0x0b, p);
+        return SendCommand(5, static_cast<uint32_t>(power));
     }
 
     // PlayerControllerMP.isRidingHorse.
     bool java::PlayerActions::RidingHorse() const {
-        const int64_t vehicle = game.motionState.ridingUid.load();
+        const int64_t vehicle = game.Movement().ridingUid;
         if (!vehicle)
             return false;
         entity::Entity e;
-        if (!game.entities.FindUnique(vehicle, e))
+        if (!game.Entities().FindUnique(vehicle, e))
             return false;
-        return e.type == "minecraft:horse" ||
-               (game.IsJava1122() &&
-                (e.type == "minecraft:donkey" || e.type == "minecraft:mule" ||
-                 e.type == "minecraft:skeleton_horse" || e.type == "minecraft:zombie_horse"));
+        return std::ranges::contains(game.javaSession->Rules().horses, std::string_view(e.type));
     }
 
     bool java::PlayerActions::UseOnBlock(int x, int y, int z, int face, const float click[3]) {
@@ -310,8 +299,8 @@ namespace perlin {
         return SendBlockPlacement(x, y, z, face, click[0], click[1], click[2]);
     }
 
-    void java::PlayerActions::ResetAttributesLocked() {
-        auto& player = game.playerState;
+    void java::PlayerActions::ResetAttributes() {
+        auto& player = game.Player();
 
         game.javaPlay.movementAttribute = {};
         game.javaPlay.attackCooldown = {};
@@ -322,14 +311,15 @@ namespace perlin {
 
     // PlayerCapabilities follow the game type (WorldSettings.GameType.configurePlayerCapabilities).
     void java::PlayerActions::ApplyGameType(int type) {
-        auto& player = game.playerState;
+        auto& player = game.Player();
         auto& play = game.javaPlay;
 
         player.gameType = type;
-        game.ApplyGameTypeAbilities(type);
-        if (type == 1) {
+        game.Player().ApplyGameTypeAbilities(type);
+        const auto mode = static_cast<perlin::session::GameMode>(type);
+        if (mode == perlin::session::GameMode::Creative) {
             play.invulnerable = true;
-        } else if (type == 6) {
+        } else if (mode == perlin::session::GameMode::Spectator) {
             player.mayFly = true;
             player.isFlying = true;
             player.noClip = true;
@@ -362,29 +352,61 @@ namespace perlin {
     }
 
     void java::PlayerActions::AdjustFlySpeed(float delta) {
-        auto& player = game.playerState;
+        auto& player = game.Player();
 
         player.flySpeed = std::clamp(player.flySpeed + delta, 0.0f, 0.2f);
         ++player.abilitiesSeq;
     }
 
-    int java::PlayerActions::TakeSprintState() {
-        return game.javaPlay.sprintState.exchange(-1);
+    std::optional<bool> java::PlayerActions::TakeSprintState() {
+        return std::exchange(game.javaPlay.sprintState, std::nullopt);
     }
 
     float java::PlayerActions::MovementSpeed() const {
-        std::lock_guard lock(game.playerState.attrMutex);
         return game.javaPlay.movementAttribute.Speed();
     }
 
+    java::MovementAttribute java::PlayerActions::SpeedAttribute() const {
+        return game.javaPlay.movementAttribute;
+    }
+
+    void java::PlayerActions::SetSpeedAttribute(const java::MovementAttribute& attribute) {
+        game.javaPlay.movementAttribute = attribute;
+    }
+
     void java::PlayerActions::SetSprintingAttribute(bool sprint) {
-        std::lock_guard lock(game.playerState.attrMutex);
         game.javaPlay.movementAttribute.SetSprinting(sprint);
     }
 
     void java::PlayerActions::SetLookBlock(std::optional<std::array<int, 3>> block) {
-        std::lock_guard lock(game.worldExtraMutex);
         game.javaPlay.lookBlock = block;
+    }
+
+    void java::PlayerActions::SetRotation(float yaw, float pitch) {
+        game.Movement().pose.yaw = yaw;
+        game.Movement().pose.pitch = pitch;
+    }
+
+    bool java::PlayerActions::AwaitingSpawn() const {
+        return game.javaPlay.awaitingSpawn;
+    }
+
+    bool java::PlayerActions::BehindTerrainScreen() const {
+        return game.javaPlay.awaitingSpawn && game.javaPlay.terrainScreen;
+    }
+
+    bool java::PlayerActions::TakeTerrainClosed() {
+        return std::exchange(game.javaPlay.terrainClosed, false);
+    }
+
+    bool java::PlayerActions::BeginEntityTick() const {
+        return game.javaPlay.presence.BeginTick();
+    }
+
+    void java::PlayerActions::EndEntityTick(double x, double y, double z) {
+        game.javaPlay.presence.EndTick(x, y, z, [this](int cx, int cz) {
+            return game.NetLevel().JavaStatesSnapshot(cx, cz) != nullptr;
+        });
     }
 
     float java::PlayerActions::ReportedYaw() const {
@@ -401,7 +423,7 @@ namespace perlin {
         // Minecraft.rightClickMouse: INTERACT_AT with the hit offset; a non-marker armor
         // stand accepts it on the client, any other entity is then sent INTERACT.
         entity::Entity target;
-        if (!game.entities.Find(targetRuntimeId, target))
+        if (!game.Entities().Find(targetRuntimeId, target))
             return false;
         if (!SendInteractAt(targetRuntimeId, static_cast<float>(click[0] - target.pos.x),
                             static_cast<float>(click[1] - target.pos.y),
@@ -413,16 +435,16 @@ namespace perlin {
     }
 
     bool java::PlayerActions::StopSleeping() {
-        java::Writer packet;
-        packet.Var(static_cast<uint32_t>(game.motionState.runtimeId));
-        packet.Var(2);
-        packet.Var(0);
-        return game.javaPackets.Send(0x0b, packet);
+        return SendCommand(2);
     }
 
     bool java::PlayerActions::SendUseItemOnBlock(int x, int y, int z, int face, const float click[3],
                                                  const float[3], int, const int[3], bool) {
         return UseOnBlock(x, y, z, face, click);
+    }
+
+    bool java::PlayerActions::SendSpearAttack(const float[3], const float[3]) {
+        return false;
     }
 
     bool java::PlayerActions::SendAttackEntity(uint64_t target, const float[3], const float[3]) {
@@ -463,10 +485,14 @@ namespace perlin {
     }
 
     int java::PlayerActions::PassengerIndex() const {
-        return game.motionState.javaPassengerIndex.load();
+        return game.Movement().javaPassengerIndex;
     }
 
     int java::PlayerActions::PassengerCount() const {
-        return game.motionState.javaPassengerCount.load();
+        return game.Movement().javaPassengerCount;
+    }
+
+    void java::PlayerActions::SetProfileId(std::string uuid) {
+        game.javaPlay.profileId = std::move(uuid);
     }
 }

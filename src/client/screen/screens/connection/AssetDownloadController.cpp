@@ -6,7 +6,6 @@
 #include "client/ui/GuiViewport.hpp"
 #include "util/Env.hpp"
 #include "util/Log.hpp"
-#include "util/Version.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -17,8 +16,17 @@ namespace perlin::screen {
         : asset(d.asset), titleScreen(d.titleScreen), screens(d.screens), input(d.input), options(d.options),
           ports(d.ports) {}
 
+    void AssetDownloadController::Dismiss(ui::Hud& hud) {
+        if (!asset.IsOpen())
+            return;
+        screens.Close(asset);
+        asset.signature.clear();
+        hud.Overlay().ClearOverlay();
+        screens.Close(titleScreen);
+    }
+
     bool AssetDownloadController::Update(ui::Hud& hud, int fbW, int fbH) {
-        const std::array<assets::Job*, 2> jobs = ports.AssetJobs();
+        auto jobs = ports.AssetJobs();
         const bool preview = PERLIN_ENV("PERLIN_PREVIEW_DOWNLOAD") != nullptr;
         bool busy = false, failed = false;
         for (assets::Job* j : jobs) {
@@ -27,15 +35,14 @@ namespace perlin::screen {
         }
         if (failed && PERLIN_ENV("PERLIN_PREVIEW_TITLE"))
             asset.skip = true;
-        if (asset.skip || (!busy && !failed && !preview)) {
-            if (asset.IsOpen()) {
-                screens.Close(asset);
-                asset.signature.clear();
-                hud.Overlay().ClearOverlay();
-                screens.Close(titleScreen);
-            }
+        // Only the first install blocks the menus. Updates to an existing install download in the
+        // background and take effect on the next launch, so they never show this screen.
+        const bool required = !asset.skip && (busy || failed || preview);
+        if (!required) {
+            Dismiss(hud);
             return false;
         }
+        constexpr int jobCount = 2;
         const auto now = Clock::now();
         if (!asset.IsOpen()) {
             screens.Open(asset);
@@ -43,7 +50,7 @@ namespace perlin::screen {
             asset.sampleAt = now;
             asset.leftDown = true;
             asset.signature.clear();
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < jobCount; i++) {
                 asset.lastBytes[i] = jobs[i]->bytes.done.load();
                 asset.speed[i] = 0.0;
             }
@@ -51,7 +58,7 @@ namespace perlin::screen {
         }
         const double dt = std::chrono::duration<double>(now - asset.sampleAt).count();
         if (dt >= 0.25) {
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < jobCount; i++) {
                 const uint64_t b = jobs[i]->bytes.done.load();
                 const double inst =
                     b >= asset.lastBytes[i] ? static_cast<double>(b - asset.lastBytes[i]) / dt : 0.0;
@@ -69,13 +76,14 @@ namespace perlin::screen {
         t.subtitle = "This only happens the first time Perlin starts.";
         const char* labels[2] = {"Minecraft resources", "Fonts and menu art"};
         int indeterminate = 0;
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < jobCount; i++) {
             assets::Job& j = *jobs[i];
             ui::DownloadRow row;
             row.label = labels[i];
             char buf[128];
             const uint64_t total = j.bytes.total.load(), done = j.bytes.done.load();
-            switch (preview ? assets::Stage::Downloading : j.stage.load()) {
+            const auto stage = preview ? assets::Stage::Downloading : j.stage.load();
+            switch (stage) {
             case assets::Stage::Idle:
             case assets::Stage::Checking:
                 row.status = "Connecting...";
@@ -136,9 +144,11 @@ namespace perlin::screen {
 
         const auto [scale, guiW, guiH] = ui::OverlayViewport(hud, fbW, fbH);
         const double time = std::chrono::duration<double>(now - asset.openedAt).count();
-        std::string signature = std::to_string(guiW) + "x" + std::to_string(guiH) + "|" + t.subtitle;
+        std::string signature = std::to_string(guiW) + "x" + std::to_string(guiH) + "|" + t.title + "|" +
+                                t.subtitle + "|" + t.retry + "|" + t.skip;
         for (const ui::DownloadRow& r : t.rows)
-            signature += "|" + r.status + "|" + std::to_string(static_cast<int>(r.progress * 1000.0f));
+            signature += "|" + r.label + "|" + r.status + "|" +
+                         std::to_string(static_cast<int>(r.progress * 1000.0f));
         if (indeterminate)
             signature += "|" + std::to_string(static_cast<int>(time * 30.0));
         if (signature != asset.signature || !hud.Overlay().HasOverlay()) {
@@ -153,7 +163,7 @@ namespace perlin::screen {
         hud.Overlay().MouseMove(mx / static_cast<float>(scale), my / static_cast<float>(scale));
         hud.UpdateOverlay(fbW, fbH, options.guiScale);
 
-        const bool down = input.IsMouseDown(0);
+        const bool down = input.MenuPrimaryDown();
         if (!down && asset.leftDown && now - asset.openedAt > std::chrono::milliseconds(300)) {
             const std::string hover = hud.Overlay().OverlayHover();
             if (hover == ui::kDownloadRetryId) {

@@ -6,7 +6,6 @@
 #include "client/ui/GuiViewport.hpp"
 #include "util/Env.hpp"
 #include "util/Log.hpp"
-#include "util/Version.hpp"
 #include "util/Strings.hpp"
 
 #include <algorithm>
@@ -21,8 +20,8 @@ namespace perlin::screen {
     bool DisconnectController::Update(ui::Hud& hud, int fbW, int fbH) {
         const bool preview = PERLIN_ENV("PERLIN_PREVIEW_DISCONNECT") != nullptr;
         GameSession* session = ports.Session();
-        const bool failed = preview || (session && session->GetState() == GameSession::State::Failed &&
-                                        !session->Transferring());
+        const bool failed =
+            preview || (session && session->Connection().Failed() && !session->Connection().transferring);
         const auto now = Clock::now();
         if (!failed) {
             if (disconnect.IsOpen()) {
@@ -38,10 +37,31 @@ namespace perlin::screen {
             disconnect.leftDown = false;
             return false;
         }
+        // A NetherNet/RakNet route that dies without a Disconnect packet (ICE failure,
+        // "transport closed") is retried automatically a few times, as the manual Rejoin
+        // button already does, instead of dropping the player to the disconnect screen.
+        if (!preview && session && !ports.InSingleplayer() && ports.SessionReady()) {
+            const session::DisconnectInfo lost = session->Connection().report.Disconnect();
+            if (lost.connectionLost && lost.outdated == 0) {
+                if (now - lastAutoRejoin > std::chrono::minutes(2))
+                    autoRejoins = 0;
+                if (autoRejoins < 3 && session->RequestReconnect()) {
+                    ++autoRejoins;
+                    lastAutoRejoin = now;
+                    Log("ui", "connection lost; rejoining automatically ({}/3)", autoRejoins);
+                    if (disconnect.IsOpen()) {
+                        hud.Overlay().ClearOverlay();
+                        screens.Close(disconnect);
+                        disconnect.signature.clear();
+                    }
+                    return true;
+                }
+            }
+        }
         if (!disconnect.IsOpen()) {
+            ports.CloseGameplayScreens();
             screens.Open(disconnect);
             disconnect.openedAt = now;
-            ports.CloseGameplayScreens();
             Log("ui", "disconnect screen shown");
         }
         if (!disconnect.textMode) {
@@ -52,7 +72,7 @@ namespace perlin::screen {
         ui::DisconnectScreenText t;
         t.rejoin = i18n::Tr("perlin.disconnect.rejoin");
         t.quit = i18n::Tr("menu.disconnect");
-        GameSession::DisconnectInfo info;
+        session::DisconnectInfo info;
         std::string lastError;
         if (preview) {
             info.happened = true;
@@ -69,8 +89,8 @@ namespace perlin::screen {
             if (info.outdated)
                 info.message.clear();
         } else {
-            info = session->GetDisconnectInfo();
-            lastError = session->LastError();
+            info = session->Connection().report.Disconnect();
+            lastError = session->Connection().report.Error();
         }
 
         const bool olderServer = !preview && info.outdated == 2 &&
@@ -204,7 +224,7 @@ namespace perlin::screen {
         hud.Overlay().MouseMove(mx / static_cast<float>(scale), my / static_cast<float>(scale));
         hud.UpdateOverlay(fbW, fbH, options.guiScale);
 
-        const bool down = input.IsMouseDown(0);
+        const bool down = input.MenuPrimaryDown();
         if (!down && disconnect.leftDown && now - disconnect.openedAt > std::chrono::milliseconds(300) &&
             !preview) {
             const std::string hover = hud.Overlay().OverlayHover();

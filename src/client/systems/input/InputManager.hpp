@@ -1,4 +1,5 @@
 #pragma once
+#include "client/systems/input/LookDelta.hpp"
 #include "client/systems/config/Options.hpp"
 #include "client/systems/input/Input.hpp"
 #include "client/systems/bindings/KeyMapping.hpp"
@@ -13,11 +14,6 @@
 #include <utility>
 
 namespace perlin {
-    struct LookDelta {
-        float yaw = 0;
-        float pitch = 0;
-    };
-
     struct MoveAxes {
         float strafe = 0;
         float forward = 0;
@@ -28,7 +24,8 @@ namespace perlin {
         InputManager(Input& input, Options& options) : input(input), options(options) {}
 
         using MouseButtonFilter = std::function<bool(int, bool, float, float)>;
-        void Poll(const MouseButtonFilter& mouseFilter = {});
+        using PrimaryFilter = std::function<bool(float, float)>;
+        void Poll(const MouseButtonFilter& mouseFilter = {}, const PrimaryFilter& primaryFilter = {});
         bool InjectedDown(Action action) const;
 
         bool IsDown(Action action) const;
@@ -65,6 +62,9 @@ namespace perlin {
         bool Pressed(Action action) const {
             return pressed.test(static_cast<size_t>(action)) && !(modFreeze && Freezable(action));
         }
+        bool PressedWithControl(Action action) const {
+            return Pressed(action) && ctrlPressed.test(static_cast<size_t>(action));
+        }
         float Axis(Action positive, Action negative) const;
         float AxisBeforeServerLocks(Action positive, Action negative) const;
         MoveAxes AnalogMovement() const {
@@ -78,7 +78,7 @@ namespace perlin {
                                                                            : InputInteraction::Crosshair;
         }
         LookDelta Look() const {
-            return (locks & 2u) ? LookDelta{} : look;
+            return (locks & LockLook) ? LookDelta{} : look;
         }
         float Scroll() const {
             return scroll;
@@ -93,6 +93,7 @@ namespace perlin {
             bool ctrl = false;
             bool shift = false;
             int mouse = -1;
+            bool repeat = false;
         };
         std::vector<Typed> TakeTyped() {
             return std::move(typed);
@@ -122,6 +123,7 @@ namespace perlin {
             return v;
         }
 
+        // Mod holds expire in real time. External controls instead follow the local player tick.
         void Hold(Action action, std::chrono::steady_clock::time_point until) {
             holds[static_cast<size_t>(action)] = until;
         }
@@ -148,7 +150,9 @@ namespace perlin {
         }
 
     private:
-        void Dispatch(const Binding& pressedBinding);
+        void RecordGrabEscape();
+        void PollLookAndScroll();
+        void Dispatch(const Binding& pressedBinding, bool ctrl = false);
         bool Matches(Action action, const Binding& binding) const;
         bool ActionAllowed(Action action, bool applyServerLocks) const;
         bool IsDownImpl(Action action, bool applyServerLocks, bool includeAnalog = true) const;
@@ -158,11 +162,11 @@ namespace perlin {
 
         Input& input;
         Options& options;
-        std::bitset<kActionCount> pressed;
+        std::bitset<kActionCount> pressed, ctrlPressed;
         // Mouse buttons whose press this manager has polled. The platform thread raises a button
         // before its press event is queued, so a click landing after Poll would otherwise read as
         // held for the rest of the frame and become a press on the next one.
-        std::bitset<8> polledButtons;
+        std::bitset<Input::kMouseButtonCount> polledButtons;
         bool controlled = false;
         std::bitset<kActionCount> controlActions, controlPressed;
         uint64_t controlTick = 0, controlUntil = 0;
@@ -178,6 +182,18 @@ namespace perlin {
         bool grabMouse = false, grabKeyboard = false, failsafe = false;
         std::vector<PluginInput> pluginEvents;
         std::array<std::chrono::steady_clock::time_point, 3> escapes{};
+        // These masks describe the actions Perlin filters for each incoming bit.
+        enum InputLock : uint32_t {
+            LockLook = 2u,
+            LockMovement = 4u,
+            LockStrafe = 16u,
+            LockSneak = 32u,
+            LockJump = 64u,
+            LockForward = 512u,
+            LockBack = 1024u,
+            LockLeft = 2048u,
+            LockRight = 4096u,
+        };
         uint32_t locks = 0;
         bool modFreeze = false;
         std::array<std::chrono::steady_clock::time_point, kActionCount> holds{};

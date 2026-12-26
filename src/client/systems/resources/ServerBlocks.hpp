@@ -1,9 +1,12 @@
 #pragma once
-#include "world/movement/PerlinBlockOffset.hpp"
+#include "client/systems/resources/BlockTransform.hpp"
+#include "world/item/ItemDefinition.hpp"
+#include "world/movement/BlockOffset.hpp"
 #include <array>
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,6 +26,8 @@ namespace perlin {
         std::vector<std::pair<std::string, CollisionSet>> permutations;
         CollisionSet selection;
         std::vector<std::pair<std::string, CollisionSet>> selectionPermutations;
+        std::optional<BlockTransform> transform;
+        std::vector<std::pair<std::string, BlockTransform>> transformPermutations;
         float friction = -1.0f;
         std::optional<physics::bds::BlockRandomOffset> randomOffset;
         std::vector<std::pair<std::string, physics::bds::BlockRandomOffset>> randomOffsetPermutations;
@@ -34,25 +39,26 @@ namespace perlin {
         bool cutout = false;
         std::string json;
         std::string geometry;
+        float miningHardness = 0.0f;
+
+        bool operator==(const CustomBlockDef&) const = default;
     };
 
-    struct CustomItemDef {
+    struct CustomItemDef : items::ItemDefinition {
         std::string name;
         std::string icon;
         std::string blockIcon;
         std::string displayName;
-        int armorSlot = -1;
-        int useTicks = 0;
-        // Native ComponentItem defaults to .35 without UseModifiers, but to
-        // 1.0 when that component exists and omits movement_modifier.
-        float useMovementModifier = 0.35f;
     };
 
     class ServerBlocks {
     public:
         static ServerBlocks& Instance();
 
-        void Add(CustomBlockDef def);
+        using Collisions = std::unordered_map<std::string, CustomBlockCollision>;
+        // The blocks of the server. What was built stays when a server defines the same ones again.
+        void Replace(std::vector<CustomBlockDef> defs, Collisions collisions);
+        std::optional<float> MiningHardness(const std::string& name) const;
 
         void Want(const std::string& name, int chunkX, int chunkZ);
         static constexpr int kNoChunk = 0x7fffffff;
@@ -76,6 +82,7 @@ namespace perlin {
 
         void SetItem(CustomItemDef item);
         bool Item(const std::string& name, CustomItemDef& out) const;
+        items::ItemDefinition ItemRules(const std::string& name) const;
         void ClearItems();
 
     private:
@@ -86,7 +93,7 @@ namespace perlin {
         std::unordered_set<std::string> wanted, built;
         std::unordered_set<int64_t> waitingSet;
         std::vector<std::pair<int, int>> waiting;
-        std::unordered_map<std::string, CustomBlockCollision> collisions;
+        Collisions collisions;
         std::atomic<uint64_t> collisionRevision{0};
         std::unordered_map<std::string, CustomItemDef> items;
     };

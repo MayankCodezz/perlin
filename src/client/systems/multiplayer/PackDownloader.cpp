@@ -1,12 +1,14 @@
 #include "client/systems/multiplayer/PackDownloader.hpp"
 #include "client/systems/resources/ServerPacks.hpp"
-#include "network/Http.hpp"
+#include "network/http/Http.hpp"
 #include "util/Strings.hpp"
+#include "client/systems/multiplayer/PackStackOrder.hpp"
 
 #include <openssl/evp.h>
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -81,8 +83,12 @@ namespace perlin {
         currentKey.clear();
         queuedKeys.clear();
         fileFor.clear();
+        offeredSizes.clear();
         active.clear();
         offeredPacks.clear();
+        orderedPacks.clear();
+        stackReceived = false;
+        validationRequested = false;
         retryCount = 0;
         requestedAt = {};
         downloaded = cached = 0;
@@ -95,10 +101,27 @@ namespace perlin {
         const auto path = std::filesystem::path(directory) / fileName;
         if (!std::filesystem::is_regular_file(path, ec))
             return false;
-        return size == 0 || std::filesystem::file_size(path, ec) == size;
+        const uint64_t actual = std::filesystem::file_size(path, ec);
+        if (ec)
+            return false;
+        if (size == 0 || actual == size)
+            return true;
+        // ResourcePacksInfo and ResourcePackDataInfo can advertise different
+        // sizes. Only reuse such a file when a completed, validated transfer
+        // recorded both sizes for this exact UUID/version.
+        std::ifstream receipt(path.string() + ".complete");
+        uint64_t offered = 0, received = 0;
+        return (receipt >> offered >> received) && offered == size && received == actual;
     }
 
-    bool PackDownloader::Store(const std::string& fileName, const std::vector<uint8_t>& bytes) {
+    void PackDownloader::RecordCompleted(const std::string& fileName, uint64_t offeredSize,
+                                         uint64_t actualSize) {
+        const auto path = std::filesystem::path(directory) / (fileName + ".complete");
+        std::ofstream receipt(path, std::ios::trunc);
+        receipt << offeredSize << ' ' << actualSize << '\n';
+    }
+
+    bool PackDownloader::Store(const std::string& fileName, std::span<const uint8_t> bytes) {
         std::error_code ec;
         std::filesystem::create_directories(directory, ec);
         const auto path = std::filesystem::path(directory) / fileName;
@@ -112,21 +135,21 @@ namespace perlin {
             if (!out)
                 return false;
         }
+        // Invalidate any receipt before replacing the corresponding archive.
+        std::filesystem::remove(path.string() + ".complete", ec);
+        ec.clear();
         std::filesystem::rename(tmp, path, ec);
         return !ec;
     }
 
     std::vector<std::string> PackDownloader::Plan(const std::vector<proto::TexturePackInfosEntry>& offered) {
         std::vector<std::string> request;
-        offeredPacks.clear();
+        Reset();
         totalPacks = offered.size();
-        donePacks = 0;
-        receivedBytes = 0;
-        expectedBytes = 0;
         for (const auto& pack : offered) {
             const std::string uuid = UuidString(pack.uuid);
             const std::string fileName = SafeName(uuid + "_" + pack.version) + ".zip";
-            offeredPacks.push_back({fileName, uuid, pack.contentKey});
+            offeredPacks.push_back({fileName, uuid, pack.contentKey, pack.version});
             if (Have(fileName, pack.size)) {
                 cached++;
                 donePacks++;
@@ -141,11 +164,11 @@ namespace perlin {
                     Log("packs", "{} from {}", uuid, pack.cdnUrl);
                     auto resp = http::Request(host, port, tls, "GET", path, {}, {}, {}, 60);
                     if (resp.status >= 200 && resp.status < 300 && !resp.body.empty()) {
-                        std::vector<uint8_t> bytes(resp.body.begin(), resp.body.end());
-                        if (Store(fileName, bytes)) {
+                        if (Store(fileName,
+                                  {reinterpret_cast<const uint8_t*>(resp.body.data()), resp.body.size()})) {
                             downloaded++;
                             donePacks++;
-                            Log("packs", "{} downloaded ({} bytes)", uuid, bytes.size());
+                            Log("packs", "{} downloaded ({} bytes)", uuid, resp.body.size());
                             continue;
                         }
                     }
@@ -154,14 +177,18 @@ namespace perlin {
             }
             awaiting.insert(str::Lower(uuid));
             fileFor[str::Lower(uuid)] = fileName;
+            offeredSizes[str::Lower(uuid)] = pack.size;
             request.push_back(uuid + "_" + pack.version);
         }
+        // The game asks for a sorted set.
+        std::ranges::sort(request);
+        request.erase(std::unique(request.begin(), request.end()), request.end());
         return request;
     }
 
     std::vector<PackDownloader::PackFile> PackDownloader::Files() const {
         std::vector<PackFile> out;
-        for (const Offered& o : offeredPacks) {
+        for (const Offered& o : EffectivePacks()) {
             const auto path = std::filesystem::path(directory) / o.fileName;
             std::error_code ec;
             if (std::filesystem::exists(path, ec))
@@ -170,16 +197,32 @@ namespace perlin {
         return out;
     }
 
+    void PackDownloader::SetStack(const std::vector<proto::ResourcePackIdVersionsEntry>& stack) {
+        orderedPacks = packstack::Order(offeredPacks, stack, [](const auto& missing) {
+            // Built-in packs may occur in the stack without a downloadable offer.
+            Log("packs", "stack entry {} {} has no matching downloadable offer", missing.uuid,
+                missing.version);
+        });
+        stackReceived = true;
+        Log("packs", "authoritative stack: {} of {} offered packs", orderedPacks.size(), offeredPacks.size());
+        for (const auto& pack : orderedPacks)
+            Log("packs", "stack (low to high priority): {} {}", pack.uuid, pack.version);
+    }
+
     void PackDownloader::MountAll() {
+        const auto started = std::chrono::steady_clock::now();
         const ServerPacks::Batch batch;
         std::vector<ServerPacks::PackRef> refs;
-        for (const Offered& o : offeredPacks) {
+        for (const Offered& o : EffectivePacks()) {
             const auto path = std::filesystem::path(directory) / o.fileName;
             std::error_code ec;
             if (std::filesystem::exists(path, ec))
                 refs.push_back({path.string(), o.uuid, o.key});
         }
         ServerPacks::Instance().Replace(refs);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        Log("startup", "Mounted {} server packs in {} ms", refs.size(),
+            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
     }
 
     PackDownloader::Result PackDownloader::OnDataInfo(const proto::ResourcePackDataInfoPacket& info) {
@@ -205,10 +248,11 @@ namespace perlin {
                 a.chunkCount = static_cast<uint32_t>(computed);
         }
         a.size = info.size;
+        if (info.maxChunkSize > 0)
+            a.window = std::clamp(512u * 1024u / info.maxChunkSize, 1u, 100u);
         expectedBytes += info.size;
         a.hash = info.hash;
         a.fileName = fileFor.contains(key) ? fileFor[key] : SafeName(key) + ".zip";
-        a.data.reserve(static_cast<size_t>(std::min<uint64_t>(info.size, 512ull << 20)));
         Log("packs", "{}: {} bytes in {} chunks", info.packId, info.size, a.chunkCount);
         if (a.chunkCount == 0) {
             r.step = Step::PackDone;
@@ -235,8 +279,13 @@ namespace perlin {
     }
 
     void PackDownloader::Refill(Active& a, Result& r) {
+        // Only the active download needs an archive buffer, not every queued pack.
+        if (a.requested == 0)
+            a.data.reserve(static_cast<size_t>(a.size));
         r.packId = a.packId;
-        while (a.requested < a.chunkCount && a.requested - a.next < a.window)
+        // Zeqa sends chunk zero last. Buffered replies have already freed their
+        // request slots even though they cannot be appended to the archive yet.
+        while (a.requested < a.chunkCount && a.requested - a.next - a.held.size() < a.window)
             r.chunks.push_back(a.requested++);
         if (!r.chunks.empty())
             r.step = Step::RequestChunk;
@@ -264,12 +313,21 @@ namespace perlin {
         }
         requestedAt = now;
         ++retryCount;
-        a.window = 1;
+        // A server can defer chunk zero until the rest have been requested.
+        // On a single-slot transfer, probe one more chunk after the first stall.
+        // Keep one slot free for progress while the first reply is pending.
+        if (a.next == 0 && a.requested < a.chunkCount) {
+            a.window = 2;
+            Refill(a, r);
+        } else {
+            a.window = 1;
+        }
         r.step = Step::RequestChunk;
         r.packId = a.packId;
-        r.chunks.push_back(a.next);
+        if (r.chunks.empty())
+            r.chunks.push_back(a.next);
         Log("packs", "retry {}/{} for {} chunk {} (requested={}, buffered={})", retryCount, kMaxRetries,
-            a.packId, a.next, a.requested, a.held.size());
+            a.packId, r.chunks.front(), a.requested, a.held.size());
         return r;
     }
 
@@ -281,51 +339,52 @@ namespace perlin {
             return r;
         Active& a = it->second;
 
-        if (chunk.chunkIndex < a.next || chunk.chunkIndex >= a.requested || chunk.chunkIndex >= a.chunkCount)
+        if (chunk.chunkIndex < a.next || chunk.chunkIndex >= a.requested || a.held.contains(chunk.chunkIndex))
             return r;
-        if (chunk.payload.size() > a.size || a.data.size() > a.size - chunk.payload.size()) {
+        if (chunk.payload.size() > a.size - a.received) {
             r.step = Step::Failed;
             r.message = "pack " + a.packId + " exceeded its announced size";
             return r;
         }
+        a.received += chunk.payload.size();
+        receivedBytes += chunk.payload.size();
+        requestedAt = Clock::now();
+        retryCount = 0;
         if (chunk.chunkIndex != a.next) {
-            if (chunk.chunkIndex < a.chunkCount)
-                a.held.emplace(chunk.chunkIndex, chunk.payload);
+            a.held.emplace(chunk.chunkIndex, chunk.payload);
             Refill(a, r);
             return r;
         }
         a.data.insert(a.data.end(), chunk.payload.begin(), chunk.payload.end());
-        receivedBytes += chunk.payload.size();
         a.next++;
         while (true) {
             auto held = a.held.find(a.next);
             if (held == a.held.end())
                 break;
-            if (held->second.size() > a.size - a.data.size()) {
-                r.step = Step::Failed;
-                r.message = "pack " + a.packId + " exceeded its announced size";
-                return r;
-            }
             a.data.insert(a.data.end(), held->second.begin(), held->second.end());
-            receivedBytes += held->second.size();
             a.held.erase(held);
             a.next++;
         }
-        requestedAt = std::chrono::steady_clock::now();
-        retryCount = 0;
         if (a.next < a.chunkCount) {
             Refill(a, r);
             return r;
         }
-        if (a.size != 0 && a.data.size() != a.size)
-            Log("packs", "warning: {} is {} bytes, the server said {}", a.packId, a.data.size(), a.size);
-        if (!a.hash.empty() && Sha256(a.data) != a.hash)
+        if (a.data.size() != a.size) {
+            r.step = Step::Failed;
+            r.message = "incomplete pack " + a.packId + ": received " + std::to_string(a.data.size()) +
+                        " of " + std::to_string(a.size) + " bytes";
+            return r;
+        }
+        const bool hashMatches = a.hash.empty() || Sha256(a.data) == a.hash;
+        if (!hashMatches)
             Log("packs", "warning: {} does not match the SHA-256 the server announced", a.packId);
         if (!Store(a.fileName, a.data)) {
             r.step = Step::Failed;
             r.message = "could not write " + a.fileName + " to " + directory;
             return r;
         }
+        if (hashMatches)
+            RecordCompleted(a.fileName, offeredSizes.at(key), a.size);
         Log("packs", "{} saved as {} ({} bytes)", a.packId, a.fileName, a.data.size());
         downloaded++;
         donePacks++;

@@ -5,6 +5,16 @@
 #include <cstdlib>
 
 namespace perlin {
+    // Urgent submissions admit centres within 40 blocks. Probe the local
+    // square before rebuilding a large backlog for a saturated mesh pool.
+    template <class Ready> bool HasUrgentMesh(int x, int z, Ready&& ready) {
+        for (int dx = -3; dx <= 3; ++dx)
+            for (int dz = -3; dz <= 3; ++dz)
+                if (ready(x + dx, z + dz))
+                    return true;
+        return false;
+    }
+
     // Keep the frame, network coordinator and driver runnable while decoding and
     // meshing. Decode count excludes its coordinating thread (which also works).
     struct RenderWorkerBudget {
@@ -28,6 +38,10 @@ namespace perlin {
                                    : cores <= 8                    ? 8ull
                                                                    : 16ull)
                                       << 20};
+        // Frame jobs share the startup pool. Bursts can use otherwise idle
+        // cores, while each dispatch bounds helpers by its actual workload.
+        if (!mobile && !browser && !addressSpaceLimited && sizeof(void*) >= 8)
+            budget.general = std::min(8u, available);
         if (browser) {
             budget.mesh = cores >= 12 ? 3u : cores >= 6 ? 2u : 1u;
             budget.generation = cores >= 8 ? 2u : 1u;

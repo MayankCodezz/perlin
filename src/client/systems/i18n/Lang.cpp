@@ -1,46 +1,68 @@
 #include "client/systems/i18n/Lang.hpp"
 
-#include "client/systems/i18n/BuiltinEnglish.hpp"
-#include "util/JsonValue.hpp"
 #include "client/systems/resources/ServerPacks.hpp"
-#include "util/Resources.hpp"
 #include "util/FileIo.hpp"
+#include "util/JsonValue.hpp"
+#include "util/Log.hpp"
+#include "util/Resources.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <initializer_list>
-#include <iostream>
 #include <string_view>
-#include "util/Log.hpp"
+#include <utility>
 
 namespace perlin::i18n {
     namespace fs = std::filesystem;
 
-    namespace {
+    namespace detail {
+        bool IsLocale(std::string_view code) {
+            return !code.empty() && std::ranges::all_of(code, [](unsigned char c) {
+                return std::isalnum(c) || c == '_' || c == '-';
+            });
+        }
 
-        size_t LoadLayers(const std::string& code, const std::string& root, const std::string& data,
-                          std::unordered_map<std::string, std::string>& out) {
-            size_t files = 0;
-            std::string text;
+        fs::file_time_type WriteTime(const fs::path& path) {
+            std::error_code ec;
+            return fs::last_write_time(path, ec);
+        }
 
-            if (code == "en_US") {
-                Lang::Parse(BuiltinEnglish(), out);
-                files++;
+        template <class Add> void ForEachText(std::string_view text, Add&& add) {
+            constexpr std::string_view utf8Bom = "\xEF\xBB\xBF";
+            size_t pos = text.starts_with(utf8Bom) ? utf8Bom.size() : 0;
+            while (pos < text.size()) {
+                const size_t end = std::min(text.find('\n', pos), text.size());
+                std::string_view line = text.substr(pos, end - pos);
+                pos = end + 1;
+                if (line.ends_with('\r'))
+                    line.remove_suffix(1);
+                if (line.starts_with("##"))
+                    continue;
+                const size_t eq = line.find('=');
+                if (eq == std::string_view::npos)
+                    continue;
+                const std::string_view raw = line.substr(eq + 1);
+                std::string value(raw.substr(0, raw.find("\t#")));
+                for (const std::string_view token :
+                     {std::string_view("~LINEBREAK~"), std::string_view("\\n")})
+                    for (size_t at = value.find(token); at != std::string::npos;
+                         at = value.find(token, at + 1))
+                        value.replace(at, token.size(), "\n");
+                add(std::string(line.substr(0, eq)), std::move(value));
             }
-            if (!root.empty() && file::Read(fs::path(root) / "texts" / (code + ".lang"), text)) {
-                Lang::Parse(text, out);
-                files++;
+        }
+
+        void ParseLanguageNames(const std::string& text, std::vector<LanguageInfo>& languages) {
+            json::Value doc;
+            std::string error;
+            if (!json::Value::Parse(text, doc, error) || !doc.IsArray())
+                return;
+            for (const json::Value& entry : doc.ArrayOrEmpty()) {
+                const auto& fields = entry.ArrayOrEmpty();
+                if (fields.size() >= 2 && fields[0].IsString() && fields[1].IsString())
+                    languages.push_back({fields[0].StringOrEmpty(), fields[1].StringOrEmpty()});
             }
-            for (const std::string& dir : ServerPacks::Instance().Directories())
-                if (file::Read(fs::path(dir) / "texts" / (code + ".lang"), text)) {
-                    Lang::Parse(text, out);
-                    files++;
-                }
-            if (!data.empty() && file::Read(fs::path(data) / "lang" / (code + ".lang"), text)) {
-                Lang::Parse(text, out);
-                files++;
-            }
-            return files;
         }
     }
 
@@ -49,103 +71,202 @@ namespace perlin::i18n {
         return instance;
     }
 
+    bool Lang::ParseJson(const std::string& text, std::unordered_map<std::string, std::string>& out) {
+        json::Value doc;
+        std::string error;
+        if (!json::Value::Parse(text, doc, error) || !doc.IsObject())
+            return false;
+        const auto& entries = doc.ObjectOrEmpty();
+        // Reject the entire layer before modifying any previously loaded language.
+        if (entries.empty() || std::ranges::any_of(entries, [](const auto& item) {
+                return item.first.empty() || !item.second.IsString();
+            }))
+            return false;
+        for (const auto& [key, value] : entries)
+            out.insert_or_assign(key, value.StringOrEmpty());
+        return true;
+    }
+
     void Lang::Parse(const std::string& text, std::unordered_map<std::string, std::string>& out) {
-        size_t pos = 0;
-        if (text.size() >= 3 && static_cast<uint8_t>(text[0]) == 0xEF &&
-            static_cast<uint8_t>(text[1]) == 0xBB && static_cast<uint8_t>(text[2]) == 0xBF)
-            pos = 3;
-        while (pos < text.size()) {
-            size_t end = text.find('\n', pos);
-            if (end == std::string::npos)
-                end = text.size();
-            std::string line = text.substr(pos, end - pos);
-            pos = end + 1;
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            if (line.empty() || line.starts_with("##"))
-                continue;
-            const size_t eq = line.find('=');
-            if (eq == std::string::npos)
-                continue;
-            std::string value = line.substr(eq + 1);
-            if (const size_t tab = value.find("\t#"); tab != std::string::npos)
-                value.resize(tab);
-            for (const std::string_view token : {std::string_view("~LINEBREAK~"), std::string_view("\\n")})
-                for (size_t at = value.find(token); at != std::string::npos; at = value.find(token, at + 1))
-                    value.replace(at, token.size(), "\n");
-            out[line.substr(0, eq)] = std::move(value);
-        }
+        detail::ForEachText(text, [&](std::string key, std::string value) {
+            out.insert_or_assign(std::move(key), std::move(value));
+        });
     }
 
     void Lang::Configure(const std::string& resourceRoot, const std::string& dataDir,
                          const std::string& language) {
         std::lock_guard lock(mutex);
-        const std::string wanted = language.empty() ? std::string("en_US") : language;
-        if (configured && root == resourceRoot && data == dataDir && configuredCode == wanted)
+        const uint32_t mounted = ServerPacks::Instance().Generation();
+        const bool same = configured && root == resourceRoot && data == dataDir && configuredCode == language;
+        if (same && packs == mounted)
             return;
-        configured = true;
-        root = resourceRoot;
-        data = dataDir;
-        configuredCode = wanted;
-        code = wanted;
-        Load();
+        packs = mounted;
+        if (!same || FilesChanged()) {
+            configured = true;
+            root = resourceRoot;
+            data = dataDir;
+            configuredCode = language;
+            Load();
+        }
+        LoadPacks();
+    }
+
+    void Lang::Watch(const fs::path& path) {
+        files.emplace_back(path, detail::WriteTime(path));
+    }
+
+    bool Lang::FilesChanged() const {
+        return std::ranges::any_of(files, [](const auto& file) {
+            return detail::WriteTime(file.first) != file.second;
+        });
+    }
+
+    size_t Lang::LoadLocale(const std::string& locale, Layer game, Layer user) {
+        size_t loaded = 0;
+        std::string text;
+        const auto addJson = [&] {
+            std::unordered_map<std::string, std::string> parsed;
+            if (!ParseJson(text, parsed)) {
+                Log("lang", "Ignoring invalid translation catalog for {}", locale);
+                return;
+            }
+            for (auto& [key, value] : parsed)
+                strings.insert_or_assign(key, Text{std::move(value), game});
+            ++loaded;
+        };
+        const auto read = [&](const fs::path& path) {
+            Watch(path);
+            return file::Read(path, text);
+        };
+        const auto addLang = [&](const fs::path& path, Layer layer) {
+            if (!read(path))
+                return;
+            detail::ForEachText(text, [&](std::string key, std::string value) {
+                strings.insert_or_assign(std::move(key), Text{std::move(value), layer});
+            });
+            ++loaded;
+        };
+        if (resources::Read("localization/" + locale + ".json", text))
+            addJson();
+        // A downloaded draft can contain English placeholders. Prefer native pack translations.
+        if (!data.empty() && read(fs::path(data) / "lang" / (locale + ".json")))
+            addJson();
+        if (!root.empty())
+            addLang(fs::path(root) / "texts" / (locale + ".lang"), game);
+        if (!data.empty())
+            addLang(fs::path(data) / "lang" / (locale + ".lang"), user);
+        return loaded;
+    }
+
+    size_t Lang::LoadPackLocale(const std::string& locale, Layer layer) {
+        size_t loaded = 0;
+        std::string text;
+        for (const std::string& directory : ServerPacks::Instance().Directories()) {
+            if (!file::Read(fs::path(directory) / "texts" / (locale + ".lang"), text))
+                continue;
+            detail::ForEachText(text, [&](std::string key, std::string value) {
+                const auto [it, added] = strings.try_emplace(key);
+                Text& shown = it->second;
+                if (added)
+                    replaced.emplace_back(std::move(key), std::nullopt);
+                else if (shown.layer > layer)
+                    return;
+                else if (shown.layer != Layer::EnglishPacks && shown.layer != Layer::LocalizedPacks)
+                    replaced.emplace_back(std::move(key), std::move(shown));
+                shown = {std::move(value), layer};
+            });
+            ++loaded;
+        }
+        return loaded;
     }
 
     void Lang::Load() {
-        primary.clear();
-        fallback.clear();
-        const size_t fallbackFiles = LoadLayers("en_US", root, data, fallback);
-        size_t files = fallbackFiles;
+        strings.clear();
+        replaced.clear();
+        files.clear();
+        englishFiles = LoadLocale("en_US", Layer::English, Layer::EnglishUser);
+        localizedFiles = 0;
+        if (detail::IsLocale(configuredCode) && configuredCode != "en_US")
+            localizedFiles = LoadLocale(configuredCode, Layer::Localized, Layer::LocalizedUser);
+        LoadLanguages();
+    }
+
+    void Lang::LoadPacks() {
+        for (auto& [key, text] : replaced) {
+            if (text)
+                strings[key] = std::move(*text);
+            else
+                strings.erase(key);
+        }
+        replaced.clear();
+        code = detail::IsLocale(configuredCode) ? configuredCode : "en_US";
+        size_t loaded = englishFiles + LoadPackLocale("en_US", Layer::EnglishPacks);
         if (code != "en_US") {
-            files = LoadLayers(code, root, data, primary);
-            if (files == 0 && !root.empty()) {
-                Log("lang", "no strings for {} (texts/{}.lang missing), using en_US", code, code);
+            const size_t localized = localizedFiles + LoadPackLocale(code, Layer::LocalizedPacks);
+            loaded += localized;
+            if (!localized && !root.empty()) {
+                Log("lang", "No strings for {}, using en_US", code);
                 code = "en_US";
             }
         }
+        version++;
+        Log("lang", "language {}: {} strings ({} file(s)), {} languages available", code, strings.size(),
+            loaded, languages.size());
+    }
+
+    void Lang::LoadLanguages() {
         languages.clear();
         std::string text;
-        if (!root.empty() && file::Read(fs::path(root) / "texts" / "language_names.json", text)) {
-            json::Value doc;
-            std::string error;
-            if (json::Value::Parse(text, doc, error) && doc.IsArray())
-                for (const json::Value& entry : doc.array)
-                    if (entry.IsArray() && entry.array.size() >= 2 && entry.array[0].IsString() &&
-                        entry.array[1].IsString())
-                        languages.push_back({entry.array[0].string, entry.array[1].string});
+        if (!root.empty()) {
+            const fs::path names = fs::path(root) / "texts" / "language_names.json";
+            Watch(names);
+            if (file::Read(names, text))
+                detail::ParseLanguageNames(text, languages);
         }
         if (languages.empty())
             languages.push_back({"en_US", "English (United States)"});
-        version++;
-        Log("lang", "language {}: {} strings ({} file(s)), {} languages available", code,
-            primary.size() + fallback.size(), files, languages.size());
+        if (!data.empty()) {
+            const fs::path folder = fs::path(data) / "lang";
+            Watch(folder);
+            std::error_code ec;
+            const size_t installed = languages.size();
+            for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto& path = it->path();
+                if (path.extension() != ".json" || !it->is_regular_file(ec))
+                    continue;
+                const auto id = path.stem().string();
+                if (detail::IsLocale(id) &&
+                    std::ranges::find(languages, id, &LanguageInfo::code) == languages.end())
+                    languages.push_back({id, id});
+            }
+            std::ranges::sort(languages.begin() + installed, languages.end(), {}, &LanguageInfo::code);
+        }
     }
 
     void Lang::LoadFromText(const std::string& primaryText, const std::string& fallbackText) {
         std::lock_guard lock(mutex);
-        primary.clear();
-        fallback.clear();
-        Parse(primaryText, primary);
-        Parse(fallbackText, fallback);
+        configured = false;
+        strings.clear();
+        replaced.clear();
+        for (const std::string* text : {&fallbackText, &primaryText})
+            detail::ForEachText(*text, [&](std::string key, std::string value) {
+                strings.insert_or_assign(std::move(key), Text{std::move(value)});
+            });
         version++;
     }
 
     bool Lang::Find(const std::string& key, std::string& out) const {
-        std::lock_guard lock(mutex);
-        if (const auto it = primary.find(key); it != primary.end()) {
-            out = it->second;
-            return true;
-        }
-        if (const auto it = fallback.find(key); it != fallback.end()) {
-            out = it->second;
-            return true;
-        }
-        return false;
+        std::shared_lock lock(mutex);
+        const auto it = strings.find(key);
+        if (it == strings.end())
+            return false;
+        out = it->second.value;
+        return true;
     }
 
     bool Lang::Has(const std::string& key) const {
-        std::string unused;
-        return Find(key, unused);
+        std::shared_lock lock(mutex);
+        return strings.contains(key);
     }
 
     std::string Lang::Tr(const std::string& key) const {
@@ -162,6 +283,7 @@ namespace perlin::i18n {
 
     std::string Lang::Format(const std::string& pattern, const std::vector<std::string>& args) {
         std::string out;
+        out.reserve(pattern.size());
         size_t next = 0;
         for (size_t i = 0; i < pattern.size(); i++) {
             const char c = pattern[i];
@@ -202,7 +324,7 @@ namespace perlin::i18n {
     }
 
     std::vector<LanguageInfo> Lang::Languages() const {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         return languages;
     }
 }

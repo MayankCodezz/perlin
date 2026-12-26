@@ -1,8 +1,11 @@
 #include "client/systems/audio/Pcm.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <string_view>
 
 #define STB_VORBIS_NO_PUSHDATA_API
 #include <stb_vorbis.c>
@@ -100,7 +103,8 @@ namespace perlin::audio {
                             data + (f * static_cast<size_t>(channels) + static_cast<size_t>(c)) * kFrameBytes;
                         const uint32_t coefs = U32(frame), shifts = U32(frame + 4);
                         int32_t hist1 = S16(frame + 8), hist2 = S16(frame + 10);
-                        size_t written = f * kFrameSamples;
+                        std::array<int16_t, kFrameSamples> block;
+                        auto next = block.begin();
                         for (int i = 0; i < 8; i++) {
                             const int index = static_cast<int>((coefs >> (i * 4)) & 0xF) & 7;
                             const int shift = 22 - static_cast<int>((shifts >> (i * 4)) & 0xF);
@@ -114,13 +118,15 @@ namespace perlin::audio {
                                     s = std::clamp(s, -32768, 32767);
                                     hist2 = hist1;
                                     hist1 = s;
-                                    if (written < samples)
-                                        out.samples[written * static_cast<size_t>(channels) +
-                                                    static_cast<size_t>(c)] = static_cast<int16_t>(s);
-                                    written++;
+                                    *next++ = static_cast<int16_t>(s);
                                 }
                             }
                         }
+                        const size_t first = f * kFrameSamples;
+                        const size_t n = std::min<size_t>(kFrameSamples, samples - first);
+                        int16_t* target = &out.samples[first * static_cast<size_t>(channels)] + c;
+                        for (size_t i = 0; i < n; i++)
+                            target[i * static_cast<size_t>(channels)] = block[i];
                     }
                 return true;
             }
@@ -182,28 +188,37 @@ namespace perlin::audio {
         }
 
         bool DecodeOgg(const std::vector<uint8_t>& b, Pcm& out, std::string* error) {
-            int channels = 0, rate = 0;
-            short* decoded = nullptr;
-            const int frames =
-                stb_vorbis_decode_memory(b.data(), static_cast<int>(b.size()), &channels, &rate, &decoded);
-            if (frames <= 0 || !decoded || channels < 1) {
+            const std::unique_ptr<stb_vorbis, decltype(&stb_vorbis_close)> stream(
+                stb_vorbis_open_memory(b.data(), static_cast<int>(b.size()), nullptr, nullptr),
+                &stb_vorbis_close);
+            if (!stream) {
                 Fail(error, "invalid Ogg Vorbis data");
-                free(decoded);
                 return false;
             }
-            if (channels > 2) {
-                out.samples.resize(static_cast<size_t>(frames) * 2);
-                for (int i = 0; i < frames; i++) {
-                    out.samples[static_cast<size_t>(i) * 2] = decoded[static_cast<size_t>(i) * channels];
-                    out.samples[static_cast<size_t>(i) * 2 + 1] =
-                        decoded[static_cast<size_t>(i) * channels + 1];
-                }
-                channels = 2;
-            } else {
-                out.samples.assign(decoded, decoded + static_cast<size_t>(frames) * channels);
+            const stb_vorbis_info info = stb_vorbis_get_info(stream.get());
+            const int channels = std::min(info.channels, 2);
+            // The last page names the length, but a broken file can name any.
+            constexpr size_t kMaxReserved = 32u * 1024u * 1024u;
+            const std::string_view text(reinterpret_cast<const char*>(b.data()), b.size());
+            if (const size_t page = text.rfind("OggS");
+                page != std::string_view::npos && page + 10 <= b.size())
+                out.samples.reserve(
+                    std::min(size_t{U32(&b[page + 6])} * static_cast<size_t>(channels), kMaxReserved));
+            std::vector<int16_t> frame(static_cast<size_t>(info.channels) * 4096);
+            while (const int n = stb_vorbis_get_frame_short_interleaved(
+                       stream.get(), info.channels, frame.data(), static_cast<int>(frame.size()))) {
+                if (info.channels > 2)
+                    for (int i = 1; i < n; i++)
+                        std::copy_n(&frame[static_cast<size_t>(i * info.channels)], 2,
+                                    &frame[static_cast<size_t>(i) * 2]);
+                out.samples.insert(out.samples.end(), frame.begin(), frame.begin() + n * channels);
             }
-            free(decoded);
-            out.rate = rate;
+            if (out.samples.empty()) {
+                Fail(error, "invalid Ogg Vorbis data");
+                return false;
+            }
+            out.samples.shrink_to_fit();
+            out.rate = static_cast<int>(info.sample_rate);
             out.channels = channels;
             return true;
         }

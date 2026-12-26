@@ -1,4 +1,5 @@
 #include "client/systems/resources/ShaderPack.hpp"
+#include "client/systems/resources/ShaderSettings.hpp"
 #include "util/JsonValue.hpp"
 #include "client/systems/resources/BundledShaderPack.hpp"
 #include "util/Strings.hpp"
@@ -144,7 +145,7 @@ namespace perlin {
         fs::path source = fs::path(packsDir) / name;
         if (!fs::exists(source, ec) && fs::exists(source.string() + ".zip", ec))
             source = source.string() + ".zip";
-        if (!fs::exists(source, ec) && IsBundledName(name)) {
+        if (IsBundledName(name)) {
             impl->bundled = true;
             for (const char* b : kBackends) {
                 const uint8_t* data = nullptr;
@@ -153,13 +154,14 @@ namespace perlin {
                     impl->backends.insert(b);
             }
             if (impl->backends.empty()) {
-                error = "the bundled Vibrant Visuals pack has no shaders for this renderer";
+                error = "the bundled shader pack has no shaders for this renderer";
                 impl->Reset();
                 return false;
             }
-            impl->meta = BundledShaderMeta();
-            impl->label = kBundledPackName;
-            Log("shaders", "opened bundled pack {}", kBundledPackName);
+            const bool pathTracing = IsPathTracingName(name);
+            impl->meta = pathTracing ? BundledPathTracingMeta() : BundledShaderMeta();
+            impl->label = pathTracing ? kPathTracingPackName : kBundledPackName;
+            Log("shaders", "opened bundled pack {}", impl->label);
             return true;
         }
         if (!fs::exists(source, ec)) {
@@ -298,62 +300,7 @@ namespace perlin {
             std::lock_guard lock(impl->mutex);
             meta = impl->meta;
         }
-        std::vector<ShaderSetting> out;
-        json::Value root;
-        std::string error;
-        if (!json::Value::Parse(meta, root, error) || !root.IsObject())
-            return out;
-        const json::Value* list = root.Find("settings");
-        if (!list || !list->IsArray())
-            return out;
-        std::string group;
-        int nextSlot = 0;
-        for (const json::Value& obj : list->array) {
-            if (out.size() >= 32)
-                break;
-            if (!obj.IsObject())
-                continue;
-            if (const json::Value* g = obj.Find("group"); g && g->IsString())
-                group = g->string;
-            ShaderSetting s;
-            const json::Value* id = obj.Find("id");
-            s.id = id ? id->StringOr("") : "";
-            if (s.id.empty())
-                continue;
-            const auto str = [&](const char* name) {
-                const json::Value* v = obj.Find(name);
-                return v ? v->StringOr("") : std::string();
-            };
-            const auto num = [&](const char* name, double fallback) {
-                const json::Value* v = obj.Find(name);
-                if (!v)
-                    return fallback;
-                if (v->IsBool())
-                    return v->boolean ? 1.0 : 0.0;
-                return v->NumberOr(fallback);
-            };
-            s.label = str("label");
-            if (s.label.empty())
-                s.label = s.id;
-            s.group = group;
-            s.toggle = str("type") == "toggle";
-            s.min = s.toggle ? 0.0 : num("min", 0.0);
-            s.max = s.toggle ? 1.0 : num("max", 1.0);
-            if (s.max < s.min)
-                std::swap(s.min, s.max);
-            s.step = s.toggle ? 1.0 : std::max(1.0e-4, num("step", 0.1));
-            s.def = std::clamp(num("default", s.min), s.min, s.max);
-            s.slot = static_cast<int>(num("slot", static_cast<double>(nextSlot)));
-            if (s.slot < 0 || s.slot >= 32)
-                s.slot = -1;
-            else
-                nextSlot = s.slot + 1;
-            if (const json::Value* labels = obj.Find("labels"); labels && labels->IsArray())
-                for (const json::Value& l : labels->array)
-                    s.labels.push_back(l.StringOr(""));
-            out.push_back(std::move(s));
-        }
-        return out;
+        return ParseShaderSettings(meta);
     }
 
     std::vector<ShaderPreset> ShaderPack::Presets() const {
@@ -373,14 +320,14 @@ namespace perlin {
         const auto values = [](const json::Value* obj, std::map<std::string, double>& into) {
             if (!obj || !obj->IsObject())
                 return;
-            for (const auto& [key, v] : obj->object) {
+            for (const auto& [key, v] : obj->ObjectOrEmpty()) {
                 if (v.IsNumber())
-                    into[key] = v.number;
+                    into[key] = v.NumberOr();
                 else if (v.IsBool())
-                    into[key] = v.boolean ? 1.0 : 0.0;
+                    into[key] = v.BoolOr() ? 1.0 : 0.0;
             }
         };
-        for (const json::Value& obj : list->array) {
+        for (const json::Value& obj : list->ArrayOrEmpty()) {
             if (!obj.IsObject() || out.size() >= 16)
                 continue;
             ShaderPreset p;

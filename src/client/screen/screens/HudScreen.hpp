@@ -16,6 +16,11 @@
 #include "client/ui/Hud.hpp"
 #include "client/ui/HudAnimation.hpp"
 
+namespace perlin {
+    struct AimHit;
+    class LocalPlayer;
+}
+
 namespace perlin::screen {
     class HudScreen {
     public:
@@ -30,12 +35,11 @@ namespace perlin::screen {
             Camera& camera;
             std::unique_ptr<FrameLoop>& loop;
             float& hudPartial;
-            int& previewSlot;
+            const LocalPlayer& player;
             ui::ChatLog& chat;
             screen::FormScreen& form;
             screen::InventoryScreen& inventory;
             screen::PauseScreen& pause;
-            std::unique_ptr<GameSession>& session;
             std::function<void(ui::HudState&)> applyModSlotOverlays;
             std::function<void(ui::HudState&)> applyModHud;
             std::function<bool()> worldCovered;
@@ -48,6 +52,8 @@ namespace perlin::screen {
             replay::ReplayController& replayCtl;
             std::function<void(int, int)> drawModTint;
             std::function<void(int, int, bool)> drawModGfx;
+            std::function<void(const FrameContext&, entity::EntityRenderer::FrameIn&)> describeOwnPlayer;
+            const AimHit* aimHit = nullptr;
         };
 
         explicit HudScreen(Deps deps);
@@ -61,14 +67,14 @@ namespace perlin::screen {
 
     private:
         void FillHudChat(ui::HudState& s);
-        void FillHudSidebar(ui::HudState& s, GameSession* live, bool preview);
         void FillPreviewHud(ui::HudState& s);
         void FillHudVitals(ui::HudState& s, GameSession& live);
         void FillHudScreenAnimation(ui::HudState& s, GameSession& live);
-        void FillHudInventory(ui::HudState& s, GameSession& live);
+        // Refill in place so item names, enchants and lore retain their storage between frames.
+        void FillHudInventory(ui::HudState& s, GameSession* live);
         void FillHudLocator(ui::HudState& s, GameSession& live);
         void FillHudTabList(ui::HudState& s, GameSession& live);
-        void FillHudHeldName(ui::HudState& s, bool javaEdition);
+        void FillHudHeldName(ui::HudState& s);
         void FillHudPickNotice(ui::HudState& s, GameSession& live);
         void FillHudTitleText(ui::HudState& s, GameSession& live);
         void FillHudState(ui::HudState& s, GameSession* live, bool preview);
@@ -83,12 +89,11 @@ namespace perlin::screen {
         Camera& camera;
         std::unique_ptr<FrameLoop>& loop;
         float& hudPartial;
-        int& previewSlot;
+        const LocalPlayer& player;
         ui::ChatLog& chat;
         screen::FormScreen& form;
         screen::InventoryScreen& inventory;
         screen::PauseScreen& pause;
-        std::unique_ptr<GameSession>& session;
         std::function<void(ui::HudState&)> applyModSlotOverlays;
         std::function<void(ui::HudState&)> applyModHud;
         std::function<bool()> worldCovered;
@@ -102,14 +107,35 @@ namespace perlin::screen {
         replay::ReplayController& replayCtl;
         std::function<void(int, int)> drawModTint;
         std::function<void(int, int, bool)> drawModGfx;
+        std::function<void(const FrameContext&, entity::EntityRenderer::FrameIn&)> describeOwnPlayer;
+        const AimHit* aimHit;
         double hudRetry = 0;
         bool hudBootstrap = false;
 
-        GameSession::ScreenAnimation screenAnimation;
+        session::ScreenAnimation screenAnimation;
         GuiDataState::Notice pickNotice;
         int pickNoticeTicks = 0;
+        entity::EntityRenderer::FrameIn dollFrame(const FrameContext& f, const glm::dvec3& camera) const;
+        // A lying player is drawn higher in a menu, in GUI pixels.
+        float dollLift(const entity::Entity& doll) const;
         void DrawPaperDoll(FrameContext& f, int fbW, int fbH);
+        // The player model of a pack screen's paper_doll_renderer or live_player_renderer.
+        void DrawPackPlayer(FrameContext& f, int fbW, int fbH);
+        // A preview the pointer turns starts slightly to the side, as in Bedrock's own screens.
+        struct PreviewTurn {
+            float yaw = 30.0f, lastX = 0.0f;
+            bool held = false, turning = false;
+        } previewTurn;
         void DrawJavaMap(GameSession& live, int fbW, int fbH);
+        // The map in the hand and what it was built from.
+        struct HeldMap {
+            float left = 0, top = 0, pixel = 0;
+            std::vector<uint32_t> pixels;
+            std::vector<java::MapIcon> icons;
+            std::vector<UiVertex> vertices;
+            MeshSphere sphere;
+            bool Shows(const session::MapView& map, float x, float y, float scale) const;
+        } heldMap;
         bool PaperDollActive(GameSession& live);
         struct {
             std::chrono::steady_clock::time_point last;

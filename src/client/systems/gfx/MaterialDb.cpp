@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 #include "util/Log.hpp"
 
 namespace perlin::material {
@@ -130,9 +131,9 @@ namespace perlin::material {
         void StringList(const Json* arr, std::vector<std::string>& out) {
             if (!arr || !arr->IsArray())
                 return;
-            for (const Json& v : arr->array)
+            for (const Json& v : arr->ArrayOrEmpty())
                 if (v.IsString())
-                    out.push_back(v.string);
+                    out.push_back(v.StringOrEmpty());
         }
 
         void ApplyStencilFace(Stencil& st, const Json& face) {
@@ -188,7 +189,7 @@ namespace perlin::material {
         const auto readSamplers = [&](const Json* arr) {
             if (!arr || !arr->IsArray())
                 return;
-            for (const Json& s : arr->array) {
+            for (const Json& s : arr->ArrayOrEmpty()) {
                 if (!s.IsObject())
                     continue;
                 Sampler sampler;
@@ -228,7 +229,7 @@ namespace perlin::material {
             def.primitive = v->StringOr(def.primitive);
         if (const Json* v = json.Find("vertexFields"); v && v->IsArray()) {
             def.vertexFields.clear();
-            for (const Json& f : v->array)
+            for (const Json& f : v->ArrayOrEmpty())
                 if (const Json* name = f.Find("field"))
                     def.vertexFields.push_back(name->StringOr(""));
         }
@@ -279,7 +280,7 @@ namespace perlin::material {
             table = doc.get();
         if (!table->IsObject())
             return;
-        for (const auto& [key, value] : table->object) {
+        for (const auto& [key, value] : table->ObjectOrEmpty()) {
             if (key == "version" || !value.IsObject())
                 continue;
             Raw raw;
@@ -294,10 +295,14 @@ namespace perlin::material {
             raws.push_back(std::move(raw));
         }
         docs.push_back(std::move(doc));
+        current = false;
     }
 
     void Db::Load(Mode newMode, const std::string& root) {
+        if (mode != newMode)
+            builtins.clear();
         mode = newMode;
+        current = false;
         docs.clear();
         raws.clear();
         rawIndex.clear();
@@ -390,9 +395,9 @@ namespace perlin::material {
             const Json* variants = (*it)->json->Find("variants");
             if (!variants || !variants->IsArray())
                 continue;
-            for (const Json& entry : variants->array)
+            for (const Json& entry : variants->ArrayOrEmpty())
                 if (entry.IsObject())
-                    for (const auto& [vname, vjson] : entry.object)
+                    for (const auto& [vname, vjson] : entry.ObjectOrEmpty())
                         collected[vname] = &vjson;
         }
         for (const auto& [vname, vjson] : collected) {
@@ -407,9 +412,12 @@ namespace perlin::material {
     }
 
     void Db::Resolve() {
+        if (std::exchange(current, true))
+            return;
         resolved.clear();
         resolving.clear();
-        FillBuiltins();
+        if (builtins.empty())
+            FillBuiltins();
         for (const Raw& r : raws)
             ResolveOne(r.name);
     }
@@ -455,7 +463,6 @@ namespace perlin::material {
     }
 
     void Db::FillBuiltins() {
-        builtins.clear();
         for (const SourcePass& source : kSourcePasses) {
             Def d;
             d.name = std::string(source.family) + "." + source.pass;
@@ -897,7 +904,7 @@ namespace perlin::material {
         if (builtins.empty())
             FillBuiltins();
         for (const auto& [k, v] : builtins)
-            resolved.emplace(k, v);
+            resolved.try_emplace(k, v);
     }
 
     const Def* Db::Find(const std::string& name) const {

@@ -2,11 +2,12 @@
 #include "client/systems/sprites/UiAssets.hpp"
 #include "client/systems/config/Options.hpp"
 #include "client/ui/TitleModel.hpp"
-#include "network/FriendWorld.hpp"
-#include "network/LanDiscovery.hpp"
+#include "network/xbox/Featured.hpp"
+#include "network/xbox/FriendWorld.hpp"
+#include "network/nethernet/LanSession.hpp"
 #include "util/TaskGroup.hpp"
-#include "util/ThreadPool.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -22,7 +23,6 @@ namespace perlin::servers {
         struct Deps {
             Options& options;
             ui::UiAssets& uiAssets;
-            std::unique_ptr<ThreadPool>& workers;
             TaskGroup& tasks;
             std::function<bool()> activeIsMicrosoft;
             std::function<std::string()> activeAuthPath;
@@ -57,6 +57,7 @@ namespace perlin::servers {
 
         void JoinServer(const std::string& address);
         void JoinRealm(long long id);
+        void JoinExperience(const std::string& experienceId, const std::string& name = {});
         void JoinFriend(const ui::ServerEntry& entry);
         void JoinLanGame(const ui::ServerEntry& entry);
         void AddRealm(const std::string& code);
@@ -73,13 +74,14 @@ namespace perlin::servers {
         using TimePoint = Clock::time_point;
 
         bool CheckBedrockAccount();
+        bool CheckLanAccount();
+        void JoinLan(const std::string& name, uint64_t id);
         void BeginLeaseJoin(const std::string& text);
         void FailLeaseJoin(const std::string& text);
         void RebuildFriendSections(ui::TitleModel& title);
 
         Options& options;
         ui::UiAssets& uiAssets;
-        std::unique_ptr<ThreadPool>& workers;
         TaskGroup& tasks;
         std::function<bool()> activeIsMicrosoft;
         std::function<std::string()> activeAuthPath;
@@ -89,12 +91,22 @@ namespace perlin::servers {
         std::function<std::string(bool)> accountEditionError;
 
         mutable std::mutex pingMutex;
-        std::map<std::string, ui::ServerEntry> pingResults;
+        struct PingEntry {
+            ui::ServerEntry result;
+            uint64_t generation = 0;
+        };
+        std::map<std::string, PingEntry> pingResults;
+        uint64_t nextPingGeneration = 0;
         mutable std::mutex tabMutex;
         std::vector<ui::ServerEntry> tabLan, tabRealms, tabFriends, tabFeatured;
+        std::map<std::string, std::string> featuredDirectFallback;
+        featured::PlayerCountsCache featuredCountsCache;
         std::string tabLanMsg, tabRealmsMsg, tabFriendsMsg, tabJoinMsg, realmJoinAddress;
         bool tabDirty = false, realmJoinReady = false;
+        std::array<bool, 3> openSections{};
+        std::atomic<bool> cancelLanScan{false};
         std::atomic<bool> lanBusy{false}, realmsBusy{false}, friendsBusy{false}, realmJoinBusy{false};
+        std::atomic<bool> experienceJoinBusy{false};
         std::atomic<bool> featuredBusy{false}, featuredPing{false}, featuredCacheLoaded{false};
         std::atomic<bool> realmAddBusy{false}, realmAddedFlag{false};
         TimePoint realmAddedAt;

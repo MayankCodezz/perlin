@@ -21,17 +21,23 @@ namespace perlin::jshader {
 
     using OptionValues = std::map<std::string, std::string>;
 
-    struct LineOrigin {
-        std::string file;
-        int line = 0;
-    };
-
     struct ExpandedSource {
         std::string text;
-        std::vector<LineOrigin> origins;
-        std::set<std::string> files;
         bool ok = true;
         std::string error;
+    };
+
+    // One file of the pack with its options applied; every include directive is cut out of the text.
+    struct IncludeFile {
+        struct Include {
+            size_t at;
+            int line;
+            std::string path;
+        };
+        std::string path;
+        std::string text;
+        std::vector<Include> includes;
+        bool found = false;
     };
 
     struct IncludeContext {
@@ -39,10 +45,11 @@ namespace perlin::jshader {
         const OptionValues* overrides = nullptr;
         std::vector<ShaderOption>* options = nullptr;
         std::set<std::string> seenOptionKeys;
+        const std::map<std::string, std::vector<std::string>>* declaredValues = nullptr;
+        std::map<std::string, IncludeFile> files;
     };
 
     ExpandedSource ExpandIncludes(IncludeContext& ctx, const std::string& path);
     void ScanOptionsInText(IncludeContext& ctx, const std::string& path, const std::string& text,
                            bool nested = false);
-    ExpandedSource ExpandIncludesText(IncludeContext& ctx, const std::string& path, const std::string& text);
 }

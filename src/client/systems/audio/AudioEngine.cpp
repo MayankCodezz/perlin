@@ -16,6 +16,7 @@
 #include <cmath>
 #include <iostream>
 #include <exception>
+#include <utility>
 #include "util/Log.hpp"
 
 namespace perlin::audio {
@@ -237,22 +238,22 @@ namespace perlin::audio {
     }
 
     void AudioEngine::SetVolumes(const Volumes& v) {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(settingsMutex);
         volumes = v;
     }
 
     void AudioEngine::SetListener(const glm::dvec3& position, float yawDegrees) {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(settingsMutex);
         listener = position;
         listenerYaw = yawDegrees;
     }
 
     void AudioEngine::SetModVolumes(const Volumes& v) {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(settingsMutex);
         modVolumes = v;
     }
     Volumes AudioEngine::EffectiveVolumes() const {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(settingsMutex);
         Volumes out;
         for (size_t i = 0; i < out.v.size(); ++i)
             out.v[i] = volumes.v[i] * modVolumes.v[i];
@@ -279,10 +280,12 @@ namespace perlin::audio {
             !std::isfinite(voice.pitch) || voice.pitch < 0.0f || !std::isfinite(voice.cursor) ||
             voice.cursor < 0.0)
             return 0;
+        if (voice.positional && !voice.bypassRangeCheck) {
+            std::lock_guard settingsLock(settingsMutex);
+            if (glm::length(voice.position - listener) > static_cast<double>(voice.range))
+                return 0;
+        }
         std::lock_guard lock(mutex);
-        if (voice.positional && !voice.bypassRangeCheck &&
-            glm::length(voice.position - listener) > static_cast<double>(voice.range))
-            return 0;
         const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                          std::chrono::steady_clock::now().time_since_epoch())
                                                          .count());
@@ -339,6 +342,21 @@ namespace perlin::audio {
         return std::ranges::any_of(voices, [id](const Voice& v) {
             return v.id == id && !v.stopping;
         });
+    }
+
+    bool AudioEngine::TryActiveVoices(std::vector<uint64_t>& ids) const {
+        ids.reserve(kMaxVoices);
+        {
+            std::unique_lock lock(mutex, std::try_to_lock);
+            if (!lock.owns_lock())
+                return false;
+            ids.clear();
+            for (const auto& voice : voices)
+                if (!voice.stopping)
+                    ids.push_back(voice.id);
+        }
+        std::sort(ids.begin(), ids.end());
+        return true;
     }
 
     void AudioEngine::SetVolume(uint64_t id, float volume) {
@@ -413,8 +431,18 @@ namespace perlin::audio {
 
     void AudioEngine::Mix(float* out, int frames) {
         std::lock_guard lock(mutex);
-        const float master = volumes.Get(Category::Master) * modVolumes.Get(Category::Master);
-        const double yaw = static_cast<double>(listenerYaw) * 3.14159265358979323846 / 180.0;
+        Volumes gains;
+        glm::dvec3 origin;
+        float mixYaw;
+        {
+            std::lock_guard settingsLock(settingsMutex);
+            for (size_t i = 0; i < gains.v.size(); ++i)
+                gains.v[i] = volumes.v[i] * modVolumes.v[i];
+            origin = listener;
+            mixYaw = listenerYaw;
+        }
+        const float master = gains.Get(Category::Master);
+        const double yaw = static_cast<double>(mixYaw) * 3.14159265358979323846 / 180.0;
         const glm::dvec2 right(-std::cos(yaw), -std::sin(yaw));
         const float fadeStep = 1.0f / (0.02f * static_cast<float>(rate));
         for (Voice& v : voices) {
@@ -428,10 +456,10 @@ namespace perlin::audio {
             float left = 1.0f, rightGain = 1.0f;
             float categoryGain = 1.0f;
             if (v.category != Category::Master)
-                categoryGain *= volumes.Get(v.category) * modVolumes.Get(v.category);
+                categoryGain *= gains.Get(v.category);
             float attenuation = 1.0f;
             if (v.positional) {
-                const glm::dvec3 d = v.position - listener;
+                const glm::dvec3 d = v.position - origin;
                 const double dist = glm::length(d);
                 attenuation = Attenuation(static_cast<float>(dist), v.range, v.minDistance);
                 double pan = 0.0;
@@ -449,7 +477,45 @@ namespace perlin::audio {
                 static_cast<double>(pcm.rate) * static_cast<double>(v.pitch) / static_cast<double>(rate);
             float gain = VoiceGain(v.volume, categoryGain) * attenuation;
             const int channels = pcm.channels;
-            for (int i = 0; i < frames; i++) {
+            int i = 0;
+            // Up to the last sample a steady voice keeps its gain and never wraps.
+            if (!v.stopping && !(v.volumeFadeFrames > 0.0)) {
+                const double last = static_cast<double>(total - 1);
+                const float g = gain * v.fade;
+                double cursor = v.cursor;
+                const auto play = [&](const auto& sample) {
+                    for (; i < frames && cursor < last; ++i) {
+                        const size_t i0 = static_cast<size_t>(cursor);
+                        const float t = static_cast<float>(cursor - static_cast<double>(i0));
+                        const auto [l, r] = sample(i0, t);
+                        out[i * 2] += l * g * left;
+                        out[i * 2 + 1] += r * g * rightGain;
+                        cursor += step;
+                    }
+                };
+                const int16_t* samples = pcm.samples.data();
+                if (g == 0.0f && std::isfinite(left) && std::isfinite(rightGain)) {
+                    for (; i < frames && cursor < last; ++i)
+                        cursor += step;
+                } else if (channels == 1) {
+                    play([samples](size_t i0, float t) {
+                        const float a = samples[i0], b = samples[i0 + 1];
+                        const float s = (a + (b - a) * t) * (1.0f / 32768.0f);
+                        return std::pair(s, s);
+                    });
+                } else {
+                    play([samples, positional = v.positional](size_t i0, float t) {
+                        const float al = samples[i0 * 2], bl = samples[i0 * 2 + 2];
+                        const float ar = samples[i0 * 2 + 1], br = samples[i0 * 2 + 3];
+                        const float l = (al + (bl - al) * t) * (1.0f / 32768.0f);
+                        const float r = (ar + (br - ar) * t) * (1.0f / 32768.0f);
+                        const float middle = (l + r) * 0.5f;
+                        return positional ? std::pair(middle, middle) : std::pair(l, r);
+                    });
+                }
+                v.cursor = cursor;
+            }
+            for (; i < frames; i++) {
                 if (v.cursor >= static_cast<double>(total)) {
                     const double cycles = std::floor(v.cursor / static_cast<double>(total));
                     if (!v.loop && cycles > static_cast<double>(v.repeats)) {
@@ -516,11 +582,11 @@ namespace perlin::audio {
             }
             float categoryGain = 1.0f;
             if (st.params.category != Category::Master)
-                categoryGain *= volumes.Get(st.params.category) * modVolumes.Get(st.params.category);
+                categoryGain *= gains.Get(st.params.category);
             float gain = VoiceGain(st.params.volume, categoryGain);
             float left = 1.0f, rightGain = 1.0f;
             if (st.params.positional) {
-                const glm::dvec3 d = st.params.position - listener;
+                const glm::dvec3 d = st.params.position - origin;
                 const double dist = glm::length(d);
                 gain *= Attenuation(static_cast<float>(dist), st.params.range);
                 double pan = 0.0;

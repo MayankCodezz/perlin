@@ -1,15 +1,15 @@
-#include "client/systems/renderer/gpu/DepthClearPolicy.hpp"
-#include "client/systems/renderer/gpu/DynamicLightBound.hpp"
-#include "client/systems/renderer/gpu/UiTexturePolicy.hpp"
-#include "client/systems/renderer/gpu/DirectDrawOffsets.hpp"
+#include "client/systems/renderer/gpu/passes/DepthClearPolicy.hpp"
+#include "client/systems/renderer/gpu/passes/DynamicLightBound.hpp"
+#include "client/systems/renderer/gpu/passes/UiTexturePolicy.hpp"
+#include "client/systems/renderer/gpu/terrain/DirectDrawOffsets.hpp"
 #include <thread>
-#include "client/systems/renderer/gpu/InstanceCoalescing.hpp"
+#include "client/systems/renderer/gpu/passes/InstanceCoalescing.hpp"
 #include <chrono>
-#include "client/systems/renderer/gpu/RenderContext_rhi.hpp"
-#include "client/systems/renderer/gpu/QueueOverlapPolicy.hpp"
-#include "client/systems/renderer/gpu/CullWorkPolicy.hpp"
-#include "client/systems/renderer/gpu/SafeMode.hpp"
-#include "client/systems/renderer/gpu/PostEffects.hpp"
+#include "client/systems/renderer/gpu/context/RenderContextRhi.hpp"
+#include "client/systems/renderer/gpu/device/QueueOverlapPolicy.hpp"
+#include "client/systems/renderer/gpu/terrain/CullWorkPolicy.hpp"
+#include "client/systems/renderer/gpu/device/DeviceRecovery.hpp"
+#include "client/systems/renderer/gpu/passes/PostEffectPlan.hpp"
 #include "util/GraphicsDebugger.hpp"
 
 #include "client/systems/config/Options.hpp"
@@ -92,6 +92,8 @@ namespace perlin {
         mix(chunkCullRadius);
         mix(frame.rgss);
         mix(frame.shadowQuality);
+        if (softwareRayTracing)
+            mix(lastRayQuality);
         return h;
     }
 
@@ -122,12 +124,28 @@ namespace perlin {
             return true;
         }
         shaderReloadPending = false;
-        if (want != packActive) {
+        const bool wantRay = want && pack.Flag("softwareRayTracing", false);
+        if (want != packActive || wantRay != softwareRayRequested) {
+            fgen.valid = fgen.historyValid = false;
+            fgen.captureTime = 0.0;
             packActive = want;
+            softwareRayRequested = wantRay;
+            softwareRayTracing = wantRay;
+            shadowConfigDirty = true;
+            post.upHistoryValid = false;
+            rayVolumeReadyThisFrame = false;
+            rayQuality.Reset();
+            lastRayQuality = -1;
             gpu.Dev().wait_idle();
             gpu.ClearPipelines();
+            if (!softwareRayTracing) {
+                FreeTexture(rayMaterialTex);
+                FreeTexture(rayVolumeTex);
+                rayVolumeRevision = 0;
+            }
             if (!ResolvePrograms()) {
                 packActive = false;
+                softwareRayTracing = false;
                 ResolvePrograms();
                 return false;
             }
@@ -136,7 +154,7 @@ namespace perlin {
     }
 
     bool RenderContext_rhi::CreateStaticResources() {
-        if (features.On(gpu::GpuFeatures::GpuCull) && !terrain.Ready()) {
+        if (UseMultiDraw() && features.On(gpu::GpuFeatures::GpuCull) && !terrain.Ready()) {
             if (terrain.Init(gpu, meshes)) {
                 Log("render", "terrain is gpu-driven (compute culling, indirect count draws)");
             } else {
@@ -147,7 +165,7 @@ namespace perlin {
         }
         // Prefer compact-count terrain. Only allocate the fixed-slot fallback when
         // counted terrain is unavailable; do not pay for both buffers on every GPU.
-        if (!terrain.Ready() && !PERLIN_ENV("PERLIN_NO_GPU_CULL") && !fixedCull.Ready() &&
+        if (UseMultiDraw() && !terrain.Ready() && !PERLIN_ENV("PERLIN_NO_GPU_CULL") && !fixedCull.Ready() &&
             gpu::SafeModeLevel().load() == 0 && gpu.Caps().adapter.type != conduit::adapter_type::cpu) {
             if (!fixedCull.Init(gpu))
                 fixedCull.Shutdown();
@@ -228,12 +246,22 @@ namespace perlin {
             return false;
         const std::vector<uint8_t> blank(kLightmapBytes, 0);
         gpu.WriteTexture(lightmap.handle, 0, 0, 0, kLightmapSize, kLightmapSize, blank.data());
-        return CreateScreenTargets();
+        if (!CreateScreenTargets())
+            return false;
+        // Both native compute pipelines can compile synchronously on first use.
+        // Keep that cost out of the first player draw and its end-frame submission.
+        if (!offscreen &&
+            (gpu.Api() == conduit::api::d3d12 || gpu.Api() == conduit::api::vulkan ||
+             gpu.Api() == conduit::api::metal) &&
+            EnsureSkinning())
+            EnsureSkinBatch();
+        return true;
     }
 
     void RenderContext_rhi::DestroyStaticResources() {
         terrain.Shutdown();
         fixedCull.Shutdown();
+        packFixedCullAttempted = false;
         auto& dev = gpu.Dev();
         terrainCrossover.Reset();
         features.Release(dev);
@@ -272,9 +300,9 @@ namespace perlin {
         cloudCulledSerial = ~0u;
         cloudCulledState.clear();
         cloudBuilt = false;
-        for (TexRec* t :
-             {&lightmap, &sunTex, &moonTex, &endSkyTex, &cloudMapTex, &tileFlagsTex, &crosshair, &javaNoise,
-              &javaNormalDef, &javaSpecDef, &javaBlack, &javaCloudWater, &javaMaterials})
+        for (TexRec* t : {&lightmap, &sunTex, &moonTex, &endSkyTex, &cloudMapTex, &tileFlagsTex, &crosshair,
+                          &javaNoise, &javaNormalDef, &javaSpecDef, &javaBlack, &javaCloudWater,
+                          &javaMaterials, &rayMaterialTex, &rayVolumeTex})
             FreeTexture(*t);
         FreeCustomSkyVb();
         for (TexRec& t : customSkyTex)
@@ -325,9 +353,11 @@ namespace perlin {
 #endif
         if (!initialized || offscreen)
             return;
-        const conduit::present_mode want = vsync                          ? conduit::present_mode::fifo
-                                           : !gpu.Caps().features.tearing ? conduit::present_mode::mailbox
-                                                                          : conduit::present_mode::immediate;
+        const conduit::present_mode want =
+            vsync || gpu::ConservativeD3D12(gpu.Api(), gpu::SafeModeLevel().load())
+                ? conduit::present_mode::fifo
+            : !gpu.Caps().features.tearing ? conduit::present_mode::mailbox
+                                           : conduit::present_mode::immediate;
         if (presentApplied == static_cast<int>(want))
             return;
         presentApplied = static_cast<int>(want);
@@ -452,10 +482,15 @@ namespace perlin {
                 if (!r.bgra) {
                     auto& swapped = captureSwizzle;
                     swapped.assign(data, data + static_cast<size_t>(r.pitch) * r.h);
-                    for (uint32_t y = 0; y < r.h; y++)
-                        for (uint32_t x = 0; x < r.w; x++)
-                            std::swap(swapped[static_cast<size_t>(y) * r.pitch + x * 4],
-                                      swapped[static_cast<size_t>(y) * r.pitch + x * 4 + 2]);
+                    for (uint32_t y = 0; y < r.h; y++) {
+                        uint8_t* row = swapped.data() + static_cast<size_t>(y) * r.pitch;
+                        for (size_t at = 0, end = static_cast<size_t>(r.w) * 4; at < end; at += 4) {
+                            uint32_t pixel;
+                            std::memcpy(&pixel, row + at, 4);
+                            pixel = (pixel & 0xFF00FF00u) | (pixel >> 16 & 0xFFu) | (pixel & 0xFFu) << 16;
+                            std::memcpy(row + at, &pixel, 4);
+                        }
+                    }
                     bgra = swapped.data();
                 }
                 for (CaptureSink& sink : r.sinks)

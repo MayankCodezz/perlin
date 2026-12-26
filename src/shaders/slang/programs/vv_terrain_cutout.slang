@@ -7,6 +7,7 @@
 struct VsIn
 {
     [[vk::location(0)]] vec3 a_position : TEXCOORD0;
+    [[vk::location(1)]] vec4 a_normal : TEXCOORD1;
     [[vk::location(2)]] vec4 a_color0 : TEXCOORD2;
     [[vk::location(4)]] vec2 a_texcoord0 : TEXCOORD4;
     [[vk::location(5)]] vec4 a_texcoord1 : TEXCOORD5;
@@ -17,7 +18,7 @@ struct VsOut
     [[vk::location(0)]] vec4 v_color0 : TEXCOORD0;
     [[vk::location(1)]] vec2 v_texcoord0 : TEXCOORD1;
     [[vk::location(2)]] vec2 v_fog : TEXCOORD2;
-    [[vk::location(3)]] float v_layer : TEXCOORD3;
+    [[vk::location(3)]] nointerpolation float v_layer : TEXCOORD3;
     [[vk::location(4)]] float v_visibility : TEXCOORD4;
     [[vk::location(5)]] vec3 v_rel : TEXCOORD5;
     [[vk::location(6)]] vec2 v_light : TEXCOORD6;
@@ -30,7 +31,7 @@ struct FsIn
     [[vk::location(0)]] vec4 v_color0 : TEXCOORD0;
     [[vk::location(1)]] vec2 v_texcoord0 : TEXCOORD1;
     [[vk::location(2)]] vec2 v_fog : TEXCOORD2;
-    [[vk::location(3)]] float v_layer : TEXCOORD3;
+    [[vk::location(3)]] nointerpolation float v_layer : TEXCOORD3;
     [[vk::location(4)]] float v_visibility : TEXCOORD4;
     [[vk::location(5)]] vec3 v_rel : TEXCOORD5;
     [[vk::location(6)]] vec2 v_light : TEXCOORD6;
@@ -43,6 +44,7 @@ namespace vs_stage
 static vec4 gl_Position;
 static vec3 a_position;
 static vec4 a_color0;
+static vec4 a_normal;
 static vec2 a_texcoord0;
 static vec4 a_texcoord1;
 static vec4 v_color0;
@@ -60,7 +62,7 @@ void stageMain()
     float layer = floor(a_texcoord1.z * 255.0 + 0.5) + floor(a_texcoord1.w * 255.0 + 0.5) * 256.0;
     float foliage = vvFoliageKind(layer);
     vec3 relative;
-    gl_Position = vvTerrainClip(a_position, a_texcoord0, foliage, relative);
+    gl_Position = vvTerrainClip(vvWavingPosition(a_position, a_texcoord0, foliage), relative);
     v_foliage = foliage;
 
     v_fog = vec2(length(relative), max(length(relative.xz), abs(relative.y)));
@@ -72,7 +74,7 @@ void stageMain()
     }
     v_rel = relative;
     v_light = clamp(light / 240.0, 0.0, 1.0);
-    v_color0 = vec4(a_color0.rgb, a_color0.a);
+    v_color0 = vec4(unshadeTerrainTint(a_color0.rgb, a_normal.w), a_color0.a);
     v_texcoord0 = a_texcoord0;
     v_layer = layer;
 
@@ -104,11 +106,10 @@ void stageMain()
     float alpha = tex.a * v_color0.a;
     if (alpha < 0.5)
         discard;
-    vec3 tinted = tex.rgb * v_color0.rgb;
-    float foliage = max(step(tinted.r * 1.1, tinted.g) * step(tinted.b, tinted.g), step(0.5, v_foliage));
-    vec4 color = vec4(vvLit(tex.rgb, v_color0.rgb, n, v_rel, v_light, foliage, 0.0, vvMainLight(), vvSkyAmbient()), alpha);
+    float foliage = step(0.5, mod(floor(v_foliage + 0.5), 16.0));
+    vec4 color = vec4(vvLit(tex.rgb, v_color0.rgb, n, v_rel, v_light, foliage, 0.0, vvMainLight(), vvSkyAmbient(), 0.0), alpha);
     color = mix(vec4(vvFogColor(v_haze), color.a), color, v_visibility);
-    color.rgb = vvFog(color.rgb, v_fog, v_haze);
+    color.rgb = vvFog(color.rgb, v_fog, v_haze, v_rel);
     gl_FragColor = color;
 }
 }
@@ -118,6 +119,7 @@ VsOut vsMain(VsIn input)
 {
     vs_stage::a_position = input.a_position;
     vs_stage::a_color0 = input.a_color0;
+    vs_stage::a_normal = input.a_normal;
     vs_stage::a_texcoord0 = input.a_texcoord0;
     vs_stage::a_texcoord1 = input.a_texcoord1;
     vs_stage::stageMain();

@@ -10,6 +10,7 @@ UNIFORMS_BEGIN
     vec4 u_fogSky;
     vec4 u_modulator;
     vec4 u_textureInfo;
+    vec4 u_atlasGrid; // tiles per side of a layer, its reciprocal, tiles per layer
     vec4 u_chunk;
     vec4 u_cloudOffset;
     vec4 u_cloudColor;
@@ -33,6 +34,11 @@ UNIFORMS_BEGIN
     vec4 u_viewTexel;
     vec4 u_lightMain;
     vec4 u_lightSky;
+    vec4 u_packEffects; // pixel shadows, light shafts, reflected diffuse light, ray budget
+#ifdef PERLIN_SOFTWARE_RT
+    vec4 u_rayGrid;
+    vec4 u_raySeed;
+#endif
 #ifdef PERLIN_JAVA_UNIFORMS
     PERLIN_JAVA_UNIFORMS
 #endif

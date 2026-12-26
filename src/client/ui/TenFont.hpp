@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -18,6 +19,10 @@ namespace perlin::ui {
         static FontKind Resolve(FontKind kind);
         static void ReloadMissing();
         static uint32_t Revision();
+        // Rasterizes the normal size glyphs for a GUI scale, so that their first use does not have to.
+        static void PreparePage(int guiScale);
+        // Whether they are ready. Without the font there is nothing to prepare.
+        static bool PagePrepared(int guiScale);
 
         bool Load();
 
@@ -38,8 +43,11 @@ namespace perlin::ui {
         float LineHeight(float scale) const {
             return 9.0f * scale;
         }
+        // The height Bedrock gives a line of this font in JSON UI: its glyph cell, which spans
+        // the font's ascent and descent (rasterized into 63 of 64 texel rows).
+        float CellHeight(float scale) const;
         float Advance(uint32_t cp, float scale) const;
-        float Width(const std::string& utf8, float scale) const;
+        float Width(std::string_view utf8, float scale) const;
 
         struct Glyph {
             float u0 = 0, v0 = 0, u1 = 0, v1 = 0;

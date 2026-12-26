@@ -1,4 +1,5 @@
 #pragma once
+#include "client/systems/resources/PackPriority.hpp"
 
 #include "util/JsonValue.hpp"
 #include <algorithm>
@@ -10,7 +11,7 @@
 #include <string_view>
 
 namespace perlin::programmerart {
-    inline constexpr std::string_view kFileName = "perlin-programmer-art.zip";
+
     inline constexpr std::string_view kName = "Programmer Art";
     inline constexpr std::string_view kDescription = "The classic look of Minecraft (built-in)";
     inline constexpr size_t kMaxSize = 64u << 20;
@@ -51,8 +52,8 @@ namespace perlin::programmerart {
         const auto* size = entry->Find("size");
         if (!hash || !hash->IsString() || !size || !size->IsNumber())
             return std::nullopt;
-        const auto& h = hash->string;
-        const double n = size->number;
+        const auto& h = hash->StringOrEmpty();
+        const double n = size->NumberOr();
         if (h.size() != 40 || h.find_first_not_of("0123456789abcdef") != std::string::npos ||
             !std::isfinite(n) || n < 22 || n > kMaxSize || std::floor(n) != n)
             return std::nullopt;

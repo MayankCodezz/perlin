@@ -1,11 +1,19 @@
 #include "client/systems/attachable/Attachable.hpp"
+#include "client/systems/attachable/BonePattern.hpp"
+#include "client/systems/actor/PropertyQuery.hpp"
+#include "client/systems/actor/PackSettingQuery.hpp"
 #include "client/systems/resources/ServerPacks.hpp"
+#include "util/Strings.hpp"
 #include "util/FileIo.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <iterator>
+#include <span>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 namespace perlin::attachable {
@@ -17,11 +25,6 @@ namespace perlin::attachable {
             const size_t c = id.find(':');
             return c == std::string::npos ? id : id.substr(c + 1);
         }
-
-        std::string AfterDot(const std::string& ref) {
-            const size_t d = ref.find('.');
-            return d == std::string::npos ? ref : ref.substr(d + 1);
-        }
     }
 
     struct Host final : molang::Host {
@@ -29,57 +32,20 @@ namespace perlin::attachable {
         double animTime = 0, delta = 0;
         bool allFinished = false, anyFinished = false;
 
-        bool Query(const std::string& name, const molang::Args& args, Value& out) override {
-            if (!state)
-                return false;
-            const ItemState& s = *state;
-            const auto num = [&](double v) {
-                out = Value::Num(v);
-                return true;
-            };
-            if (name == "frame_alpha")
-                return num(s.partial);
-            if (molang::ItemUseQuery(name, args, out, s.using_, !s.mainHand, s.usedTicks, s.maxUseTicks))
-                return true;
-            if (name == "delta_time")
-                return num(delta);
-            if (name == "get_animation_frame")
-                return num(s.animationFrame);
-            if (name == "life_time")
-                return num(s.lifeSeconds);
-            if (name == "anim_time")
-                return num(animTime);
-            if (name == "all_animations_finished")
-                return num(allFinished);
-            if (name == "any_animation_finished")
-                return num(anyFinished);
-            if (name == "blocking")
-                return num(s.blocking ? 1.0 : 0.0);
-            if (name == "can_damage_nearby_mobs" || name == "has_target" || name == "is_moving")
-                return num(0);
-            if (name == "get_equipped_item_name") {
-                const bool off =
-                    !args.empty() && (args[0].isString ? args[0].s == "off_hand" : args[0].n == 1);
-                out = Value::Str(Shorten(off ? s.offHandItem : s.mainHandItem));
-                return true;
-            }
-            if (name == "item_slot_to_bone_name") {
-                out = Value::Str(s.mainHand ? "rightitem" : "leftitem");
-                return true;
-            }
-            if (name == "is_item_name_any") {
-                if (args.empty())
-                    return num(0);
-                const std::string slot = args[0].s;
-                const std::string& item =
-                    (slot.contains("offhand") || slot == "off_hand") ? s.offHandItem : s.mainHandItem;
-                for (size_t i = 1; i < args.size(); i++)
-                    if (args[i].isString && (args[i].s == item || args[i].s == Shorten(item)))
-                        return num(1);
-                return num(0);
-            }
-            return false;
+        void SetItem(const ItemState& item, molang::Scope& scope) {
+            state = &item;
+            scope.host = this;
+            static const molang::Symbol kFirstPerson = molang::Intern("is_first_person"),
+                                        kEnchanted = molang::Intern("is_enchanted"),
+                                        kPatterned = molang::Intern("is_patterned");
+            scope.variables.SetNumber(kFirstPerson, item.firstPerson);
+            scope.variables.SetNumber(kEnchanted, item.enchanted);
+            scope.variables.SetNumber(kPatterned, 0);
         }
+
+        bool QueryById(molang::Symbol id, molang::QueryCode, const molang::Args& args, Value& out) override;
+        Status QueryNumber(molang::Symbol id, molang::QueryCode code, std::span<const double> args,
+                           double& out) override;
 
         bool Context(const std::string& name, Value& out) override {
             if (!state)
@@ -98,15 +64,190 @@ namespace perlin::attachable {
         }
     };
 
+    namespace {
+        // Exactly one of the readers is set.
+        struct ItemQuery {
+            std::string_view name;
+            double (*number)(const Host&, const molang::Args&) = nullptr;
+            Value (*value)(const Host&, const molang::Args&) = nullptr;
+        };
+
+        double zero(const Host&, const molang::Args&) {
+            return 0;
+        }
+
+        double itemUse(std::string_view name, const ItemState& s, const molang::Args& args) {
+            Value out;
+            molang::ItemUseQuery(name, args, out, s.using_, !s.mainHand, s.usedTicks, s.maxUseTicks);
+            return out.n;
+        }
+
+        Value property(std::string_view name, const ItemState& s, const molang::Args& args) {
+            return s.owner ? entity::QueryProperty(*s.owner, name, args) : Value::Num(0);
+        }
+
+        Value packSetting(std::string_view name, const ItemState& s, const molang::Args& args) {
+            return entity::QueryPackSetting(s.resources ? s.resources->settings : nullptr, name, args);
+        }
+
+        double itemNameAny(const Host& host, const molang::Args& args) {
+            if (args.empty())
+                return 0;
+            const ItemState& s = *host.state;
+            const std::string& slot = args[0].s;
+            const std::string& item =
+                (slot.contains("offhand") || slot == "off_hand") ? s.offHandItem : s.mainHandItem;
+            for (size_t i = 1; i < args.size(); i++)
+                if (args[i].isString && (args[i].s == item || args[i].s == Shorten(item)))
+                    return 1;
+            return 0;
+        }
+
+        Value equippedItemName(const Host& host, const molang::Args& args) {
+            const bool off = !args.empty() && (args[0].isString ? args[0].s == "off_hand" : args[0].n == 1);
+            return Value::Str(Shorten(off ? host.state->offHandItem : host.state->mainHandItem));
+        }
+
+        constexpr ItemQuery kQueries[]{
+            {"property", nullptr,
+             [](const Host& h, const molang::Args& args) {
+                 return property("property", *h.state, args);
+             }},
+            {"has_property", nullptr,
+             [](const Host& h, const molang::Args& args) {
+                 return property("has_property", *h.state, args);
+             }},
+            {"get_pack_setting", nullptr,
+             [](const Host& h, const molang::Args& args) {
+                 return packSetting("get_pack_setting", *h.state, args);
+             }},
+            {"is_pack_setting_enabled", nullptr,
+             [](const Host& h, const molang::Args& args) {
+                 return packSetting("is_pack_setting_enabled", *h.state, args);
+             }},
+            {"is_pack_setting_selected", nullptr,
+             [](const Host& h, const molang::Args& args) {
+                 return packSetting("is_pack_setting_selected", *h.state, args);
+             }},
+            {"frame_alpha",
+             [](const Host& h, const molang::Args&) -> double {
+                 return h.state->partial;
+             }},
+            {"is_using_item",
+             [](const Host& h, const molang::Args& args) {
+                 return itemUse("is_using_item", *h.state, args);
+             }},
+            {"main_hand_item_max_duration",
+             [](const Host& h, const molang::Args& args) {
+                 return itemUse("main_hand_item_max_duration", *h.state, args);
+             }},
+            {"item_max_use_duration",
+             [](const Host& h, const molang::Args& args) {
+                 return itemUse("item_max_use_duration", *h.state, args);
+             }},
+            {"item_in_use_duration",
+             [](const Host& h, const molang::Args& args) {
+                 return itemUse("item_in_use_duration", *h.state, args);
+             }},
+            {"main_hand_item_use_duration",
+             [](const Host& h, const molang::Args& args) {
+                 return itemUse("main_hand_item_use_duration", *h.state, args);
+             }},
+            {"item_remaining_use_duration",
+             [](const Host& h, const molang::Args& args) {
+                 return itemUse("item_remaining_use_duration", *h.state, args);
+             }},
+            {"delta_time",
+             [](const Host& h, const molang::Args&) {
+                 return h.delta;
+             }},
+            {"get_animation_frame",
+             [](const Host& h, const molang::Args&) -> double {
+                 return h.state->animationFrame;
+             }},
+            {"life_time",
+             [](const Host& h, const molang::Args&) {
+                 return h.state->lifeSeconds;
+             }},
+            {"anim_time",
+             [](const Host& h, const molang::Args&) {
+                 return h.animTime;
+             }},
+            {"all_animations_finished",
+             [](const Host& h, const molang::Args&) -> double {
+                 return h.allFinished;
+             }},
+            {"any_animation_finished",
+             [](const Host& h, const molang::Args&) -> double {
+                 return h.anyFinished;
+             }},
+            {"blocking",
+             [](const Host& h, const molang::Args&) -> double {
+                 return h.state->blocking;
+             }},
+            {"can_damage_nearby_mobs", zero},
+            {"has_target", zero},
+            {"is_moving", zero},
+            {"get_equipped_item_name", nullptr, equippedItemName},
+            {"item_slot_to_bone_name", nullptr,
+             [](const Host& h, const molang::Args&) {
+                 return Value::Str(h.state->mainHand ? "rightitem" : "leftitem");
+             }},
+            {"is_item_name_any", itemNameAny},
+        };
+
+        constexpr uint8_t kNoQuery = std::size(kQueries);
+
+        const ItemQuery* queryOf(molang::Symbol symbol) {
+            static const auto bySymbol = [] {
+                std::vector<uint8_t> out;
+                for (const ItemQuery& query : kQueries) {
+                    const molang::Symbol id = molang::Intern(query.name);
+                    out.resize(std::max<size_t>(out.size(), id + 1), kNoQuery);
+                    out[id] = static_cast<uint8_t>(&query - kQueries);
+                }
+                return out;
+            }();
+            return symbol < bySymbol.size() && bySymbol[symbol] != kNoQuery ? &kQueries[bySymbol[symbol]]
+                                                                            : nullptr;
+        }
+    }
+
+    bool Host::QueryById(molang::Symbol id, molang::QueryCode, const molang::Args& args, Value& out) {
+        if (!state)
+            return false;
+        if (const ItemQuery* query = queryOf(id)) {
+            out = query->value ? query->value(*this, args) : Value::Num(query->number(*this, args));
+            return true;
+        }
+        const std::string& name = molang::SymbolName(id);
+        if (!name.contains("_pack_setting"))
+            return false;
+        out = packSetting(name, *state, args);
+        return true;
+    }
+
+    molang::Host::Status Host::QueryNumber(molang::Symbol id, molang::QueryCode code,
+                                           std::span<const double> args, double& out) {
+        const ItemQuery* query = state && args.empty() ? queryOf(id) : nullptr;
+        if (!query || !query->number)
+            return molang::Host::QueryNumber(id, code, args, out);
+        out = query->number(*this, {});
+        return Status::Number;
+    }
+
     struct Attachables::Instance {
         uint64_t generation = 0;
         std::string identifier;
         bool firstPerson = false;
+        ItemPose pose = ItemPose::Pack;
         molang::Scope scope;
         Host host;
         bool initialised = false;
-        std::map<std::string, AnimationClock> animStart;
-        std::map<std::string, ControllerPlayback> controllerStates;
+        std::vector<Playback> playing;
+        // What the names in the animate list stand for in one state of the libraries.
+        std::vector<Playable> clips;
+        uint64_t clipSource = 0;
         double now = 0;
     };
 
@@ -121,8 +262,9 @@ namespace perlin::attachable {
         Clear();
     }
 
-    bool Attachables::ArmorInfo(const std::string& identifier, std::string& geometry, std::string& texture) {
-        Entry* e = Load(identifier);
+    bool Attachables::ArmorInfo(const std::string& identifier, std::string& geometry, std::string& texture,
+                                bool vanillaOnly) {
+        Entry* e = Load(identifier, vanillaOnly);
         if (!e)
             return false;
         const auto g = e->geometries.find("default");
@@ -136,6 +278,7 @@ namespace perlin::attachable {
 
     void Attachables::Clear() {
         entries.clear();
+        vanillaEntries.clear();
         animations = AnimationLibrary();
         geometries = GeometryLibrary();
         controllers.clear();
@@ -155,47 +298,8 @@ namespace perlin::attachable {
         return true;
     }
 
-    void Attachables::LoadRenderControllers(const std::string& text) {
-        Json doc;
-        std::string error;
-        if (!Json::Parse(text, doc, error))
-            return;
-        const Json* list = doc.Find("render_controllers");
-        if (!list || !list->IsObject())
-            return;
-        for (const auto& [id, def] : list->object) {
-            RenderController rc;
-            if (const Json* g = def.Find("geometry"); g && g->IsString())
-                rc.geometry = Expr::Parse(g->string);
-            if (const Json* t = def.Find("textures"); t && t->IsArray())
-                for (const Json& e : t->array)
-                    if (e.IsString())
-                        rc.textures.push_back(Expr::Parse(e.string));
-            if (const Json* arrays = def.Find("arrays"); arrays && arrays->IsObject()) {
-                auto table = std::make_shared<molang::ArrayTable>();
-                for (const auto& [kind, group] : arrays->object)
-                    if (group.IsObject())
-                        for (const auto& [name, values] : group.object)
-                            if (values.IsArray())
-                                for (const Json& v : values.array)
-                                    (*table)[name].push_back(Value::Str(v.StringOr("")));
-                rc.arrays = std::move(table);
-            }
-            controllers[id] = std::move(rc);
-        }
-    }
-
-    void Attachables::RefreshServerIndex() {
-        const std::vector<std::string> dirs = ServerPacks::Instance().Directories();
-        std::string key;
-        for (const std::string& d : dirs)
-            key += d + "|";
-        if (key == serverKey)
-            return;
-        ++generation;
-        serverKey = key;
-        serverFiles.clear();
-        entries.clear();
+    Attachables::ServerIndex Attachables::IndexServerPacks(const std::vector<std::string>& dirs) {
+        ServerIndex files;
         namespace fs = std::filesystem;
         for (const std::string& dir : dirs) {
             std::error_code ec;
@@ -212,24 +316,52 @@ namespace perlin::attachable {
                 const Json* desc = att ? att->Find("description") : nullptr;
                 const Json* id = desc ? desc->Find("identifier") : nullptr;
                 if (id && id->IsString())
-                    serverFiles.try_emplace(id->string, it->path().string());
+                    files.insert_or_assign(id->StringOrEmpty(), it->path().string());
             }
+        }
+        return files;
+    }
+
+    bool Attachables::PrepareServerIndex() {
+        auto& packs = ServerPacks::Instance();
+        const uint32_t current = packs.OverlayGeneration();
+        if (packs.Mounting() || serverGeneration == current)
+            return true;
+        // Replacing a scan that still runs would wait for it here.
+        const bool running =
+            serverScan.valid() && serverScan.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        if (!running && (!serverScan.valid() || scanGeneration != current)) {
+            scanGeneration = current;
+            serverScan = std::async(std::launch::async, &Attachables::IndexServerPacks, packs.Overlays());
+        }
+        return false;
+    }
+
+    void Attachables::RefreshServerIndex() {
+        // The first scan can be one that was started before the packs changed again.
+        while (!PrepareServerIndex()) {
+            serverFiles = serverScan.get();
+            serverGeneration = scanGeneration;
+            ++generation;
+            entries.clear();
+            textureCache.clear();
         }
     }
 
-    Attachables::Entry* Attachables::Load(const std::string& identifier) {
-        RefreshServerIndex();
-        auto [it, inserted] = entries.try_emplace(identifier);
+    Attachables::Entry* Attachables::Load(const std::string& identifier, bool vanilla) {
+        if (!vanilla)
+            RefreshServerIndex();
+        auto& table = vanilla ? vanillaEntries : entries;
+        auto [it, inserted] = table.try_emplace(identifier);
         Entry& e = it->second;
         if (!inserted)
             return e.ok ? &e : nullptr;
-        e.loaded = true;
         const std::string name = Shorten(identifier);
         std::string text;
-        if (const auto server = serverFiles.find(identifier); server != serverFiles.end()) {
-            const std::string contents = file::Read(server->second);
-            text = contents;
-        }
+        if (!vanilla)
+            if (const auto server = serverFiles.find(identifier); server != serverFiles.end())
+                text = file::Read(server->second);
+        e.mounted = !text.empty();
         if (text.empty() && !ReadFile("attachables/" + name + ".json", text) &&
             !ReadFile("attachables/" + name + ".entity.json", text))
             return nullptr;
@@ -245,44 +377,48 @@ namespace perlin::attachable {
         e.name = name;
         const auto readMap = [&](const char* key, std::map<std::string, std::string>& dest) {
             if (const Json* m = desc->Find(key); m && m->IsObject())
-                for (const auto& [k, v] : m->object)
+                for (const auto& [k, v] : m->ObjectOrEmpty())
                     if (v.IsString())
-                        dest[k] = v.string;
+                        dest[str::Lower(k)] = v.StringOrEmpty();
         };
         readMap("textures", e.textures);
         readMap("geometry", e.geometries);
+        // Worn pieces hide the player's own layer below them.
+        const Json* scripts = desc->Find("scripts");
+        e.worn = scripts && scripts->Find("parent_setup") && !text.contains("main_hand");
+        if (vanilla) {
+            e.ok = true;
+            return &e;
+        }
         readMap("animations", e.animations);
-        if (const Json* scripts = desc->Find("scripts")) {
+        if (scripts) {
             const auto readScripts = [&](const char* key, std::vector<std::shared_ptr<Expr>>& dest) {
                 if (const Json* l = scripts->Find(key); l && l->IsArray())
-                    for (const Json& s : l->array)
+                    for (const Json& s : l->ArrayOrEmpty())
                         if (s.IsString())
-                            dest.push_back(Expr::Parse(s.string));
+                            dest.push_back(Expr::Parse(s.StringOrEmpty()));
             };
             readScripts("initialize", e.initialize);
             readScripts("pre_animation", e.preAnimation);
             if (const Json* l = scripts->Find("animate"); l && l->IsArray())
-                for (const Json& a : l->array) {
+                for (const Json& a : l->ArrayOrEmpty()) {
                     if (a.IsString())
-                        e.animate.emplace_back(a.string, nullptr);
+                        e.animate.emplace_back(str::Lower(a.StringOrEmpty()), nullptr);
                     else if (a.IsObject())
-                        for (const auto& [target, cond] : a.object)
-                            e.animate.emplace_back(
-                                target, cond.IsString() ? Expr::Parse(cond.string)
-                                                        : Expr::Constant(cond.IsNumber() ? cond.number : 1));
+                        for (const auto& [target, cond] : a.ObjectOrEmpty())
+                            e.animate.emplace_back(str::Lower(target), entity::ParseExpression(cond));
                 }
         }
         if (const Json* rcs = desc->Find("render_controllers"); rcs && rcs->IsArray())
-            for (const Json& r : rcs->array) {
+            for (const Json& r : rcs->ArrayOrEmpty()) {
                 if (r.IsString())
-                    e.renderControllers.push_back(r.string);
+                    e.renderControllers.emplace_back(r.StringOrEmpty(), nullptr);
                 else if (r.IsObject())
-                    for (const auto& [id, cond] : r.object) {
-                        (void)cond;
-                        e.renderControllers.push_back(id);
-                    }
+                    for (const auto& [id, cond] : r.ObjectOrEmpty())
+                        e.renderControllers.emplace_back(id, entity::ParseExpression(cond));
             }
-        LoadSupport(e);
+        if (!e.mounted)
+            LoadSupport(e);
         e.ok = true;
         return &e;
     }
@@ -312,10 +448,13 @@ namespace perlin::attachable {
                     animations.LoadAnimations(t);
                 });
         }
-        for (const std::string& rc : e.renderControllers) {
+        for (const auto& [rc, condition] : e.renderControllers) {
             const std::string tail = rc.substr(rc.rfind('.') + 1);
             once("render_controllers/" + tail + ".render_controllers.json", [&](const std::string& t) {
-                LoadRenderControllers(t);
+                Json doc;
+                std::string error;
+                if (Json::Parse(t, doc, error))
+                    entity::ParseRenderControllers(doc, controllers);
             });
         }
         for (const auto& [shortName, id] : e.geometries) {
@@ -335,6 +474,28 @@ namespace perlin::attachable {
         return Load(identifier) != nullptr;
     }
 
+    bool Attachables::HasMounted(const std::string& identifier) {
+        RefreshServerIndex();
+        return serverFiles.contains(identifier);
+    }
+
+    bool Attachables::IsWorn(const std::string& identifier) {
+        const Entry* entry = Load(identifier);
+        return entry && entry->worn;
+    }
+
+    bool Attachables::HasHeldModel(const std::string& identifier) {
+        return HasMounted(identifier) && !IsWorn(identifier);
+    }
+
+    bool Attachables::HasOwnModel(const std::string& identifier) {
+        const Entry* pack = HasHeldModel(identifier) ? Load(identifier) : nullptr;
+        if (!pack || !pack->mounted)
+            return false;
+        const Entry* game = Load(identifier, true);
+        return !game || game->geometries != pack->geometries;
+    }
+
     const Texture* Attachables::TextureFor(const std::string& path) {
         auto it = textureCache.find(path);
         if (it != textureCache.end())
@@ -350,25 +511,32 @@ namespace perlin::attachable {
     }
 
     Frame Attachables::Evaluate(const ItemState& state, std::shared_ptr<Instance>& inst) {
-        Frame frame;
         Entry* e = Load(state.identifier);
         if (!e)
-            return frame;
+            return {};
+        const entity::RenderResources local{geometries, animations, controllers,
+                                            generation << 32 | loadedFiles.size()};
+        const auto& resources = e->mounted && state.resources ? *state.resources : local;
+        if (state.pose == ItemPose::Native && !e->mounted) {
+            inst.reset();
+            Host host;
+            molang::Scope scope;
+            host.SetItem(state, scope);
+            return BuildFrame(*e, scope, {}, state.enchanted, resources);
+        }
         if (!inst || inst->generation != generation || inst->identifier != state.identifier ||
-            inst->firstPerson != state.firstPerson || state.lifeSeconds < inst->now) {
+            inst->firstPerson != state.firstPerson || inst->pose != state.pose ||
+            state.lifeSeconds < inst->now) {
             inst = std::make_shared<Instance>();
             inst->generation = generation;
             inst->identifier = state.identifier;
             inst->firstPerson = state.firstPerson;
+            inst->pose = state.pose;
         }
         Instance& in = *inst;
-        in.host.state = &state;
-        in.scope.host = &in.host;
+        in.host.SetItem(state, in.scope);
         in.host.delta = in.initialised ? std::clamp(state.lifeSeconds - in.now, 0.0, 0.25) : 0;
         in.now = state.lifeSeconds;
-        in.scope.variables["is_first_person"] = Value::Num(state.firstPerson);
-        in.scope.variables["is_enchanted"] = Value::Num(state.enchanted ? 1.0 : 0.0);
-        in.scope.variables["is_patterned"] = Value::Num(0);
         if (!in.initialised) {
             in.initialised = true;
             for (const auto& s : e->initialize)
@@ -378,129 +546,128 @@ namespace perlin::attachable {
             s->Eval(in.scope);
 
         Pose pose;
-        std::map<std::string, bool> active;
-        const auto play = [&](const std::string& id, const std::string& key, float weight) {
-            const Animation* a = animations.Find(id);
-            if (!a)
-                return;
-            active[key] = true;
-            auto& clock = in.animStart.try_emplace(key, AnimationClock{in.now}).first->second;
-            const double time = clock.Update(*a, in.scope, in.now, in.host.animTime);
-            Apply(*a, in.scope, static_cast<float>(time), weight, pose);
-        };
-
-        for (const auto& [shortName, cond] : e->animate) {
-            if (state.bindPose)
-                break;
-            const float rootWeight = cond ? static_cast<float>(cond->Number(in.scope)) : 1.0f;
-            if (rootWeight == 0.0f)
-                continue;
-            const auto found = e->animations.find(shortName);
-            if (found == e->animations.end())
-                continue;
-            const std::string& id = found->second;
-            if (const auto* controller = animations.FindController(id)) {
-                StateTimeGuard restore{in.scope};
-                auto& cs = in.controllerStates[id];
-                StartController(*controller, in.scope, cs.state, cs.entered, cs.started, in.now);
-                in.host.animTime = in.now - cs.entered;
-                in.host.allFinished = false;
-                in.host.anyFinished = false;
-                if (const auto current = controller->states.find(cs.state);
-                    current != controller->states.end()) {
-                    bool all = !current->second.animations.empty();
-                    for (const auto& [name, blend] : current->second.animations) {
-                        (void)blend;
-                        const auto child = e->animations.find(name);
-                        const auto* animation =
-                            child != e->animations.end() ? animations.Find(child->second) : nullptr;
-                        bool done = false;
-                        if (animation) {
-                            const std::string key = id + "/" + cs.state + "/" + child->second;
-                            const auto start = in.animStart.find(key);
-                            done = start != in.animStart.end() && start->second.Finished(*animation, in.now);
-                        }
-                        all = all && done;
-                        in.host.anyFinished = in.host.anyFinished || done;
-                    }
-                    in.host.allFinished = all;
-                }
-                cs.Advance(*controller, in.scope, in.now);
-                const auto st = controller->states.find(cs.state);
-                if (st == controller->states.end())
-                    continue;
-                cs.BeginPose(st->second, pose);
-                for (const auto& [animShort, animCond] : st->second.animations) {
-                    const float weight =
-                        rootWeight * (animCond ? static_cast<float>(animCond->Number(in.scope)) : 1.0f);
-                    if (weight == 0.0f)
-                        continue;
-                    const auto aid = e->animations.find(animShort);
-                    if (aid == e->animations.end())
-                        continue;
-                    const std::string stateKey = id + "/" + cs.state + "/" + aid->second;
-                    play(aid->second, stateKey, weight);
-                }
-                cs.FinishPose(st->second, pose);
-            } else {
-                play(id, id, rootWeight);
+        if (state.pose != ItemPose::BindPose) {
+            PlaybackFrame playback{in.scope,
+                                   in.host.delta,
+                                   in.host.animTime,
+                                   in.host.allFinished,
+                                   in.host.anyFinished,
+                                   [&](const std::string& shortName) -> Playable {
+                                       const auto found = e->animations.find(shortName);
+                                       if (found == e->animations.end())
+                                           return {};
+                                       return {resources.animations.Find(found->second),
+                                               resources.animations.FindController(found->second)};
+                                   },
+                                   {},
+                                   resources.revision * 2 + (&resources == &local ? 1 : 2)};
+            in.playing.resize(e->animate.size());
+            if (in.clipSource != playback.source) {
+                in.clipSource = playback.source;
+                in.clips.clear();
+                for (const auto& [shortName, cond] : e->animate)
+                    in.clips.push_back(playback.find(shortName));
+            }
+            for (size_t i = 0; i < e->animate.size(); ++i) {
+                const auto& cond = e->animate[i].second;
+                const float weight = cond ? static_cast<float>(cond->Number(in.scope)) : 1.0f;
+                in.playing[i].Play(in.clips[i], playback, weight, pose);
             }
         }
-        for (auto it = in.animStart.begin(); it != in.animStart.end();)
-            it = active.contains(it->first) ? std::next(it) : in.animStart.erase(it);
 
-        std::string geometryRef = "geometry.default", textureRef = "texture.default";
-        for (const std::string& rcId : e->renderControllers) {
-            const auto rc = controllers.find(rcId);
-            if (rc == controllers.end())
+        Frame frame = BuildFrame(*e, in.scope, pose, state.enchanted, resources);
+        in.host.state = nullptr;
+        return frame;
+    }
+
+    Frame Attachables::BuildFrame(const Entry& entry, molang::Scope& scope, const Pose& pose, bool enchanted,
+                                  const entity::RenderResources& resources) {
+        Frame frame;
+        frame.glint = enchanted;
+        bool resolved = false;
+        bool enabled = false;
+        for (const auto& [id, condition] : entry.renderControllers) {
+            const auto rc = resources.controllers.find(id);
+            if (rc == resources.controllers.end())
                 continue;
-            in.scope.UseArrays(rc->second.arrays);
-            if (rc->second.geometry) {
-                const Value g = rc->second.geometry->Eval(in.scope);
-                if (g.isString)
-                    geometryRef = g.s;
-            }
-            if (!rc->second.textures.empty()) {
-                const Value t = rc->second.textures.front()->Eval(in.scope);
-                if (t.isString)
-                    textureRef = t.s;
-            }
-            break;
+            resolved = true;
+            if (condition && !condition->Eval(scope).Truthy())
+                continue;
+            enabled = true;
+            const double previous = scope.thisValue;
+            AppendLayer(frame, entry, scope, pose, resources.geometries, rc->second);
+            scope.UseArrays(nullptr);
+            scope.thisValue = previous;
         }
-        const auto geoId = e->geometries.find(AfterDot(geometryRef));
-        if (geoId == e->geometries.end())
-            return frame;
-        const Geometry* geometry = geometries.Find(geoId->second);
+        if (!resolved)
+            AppendLayer(frame, entry, scope, pose, resources.geometries, {});
+        else if (!enabled)
+            frame.valid = true;
+        return frame;
+    }
+
+    void Attachables::AppendLayer(Frame& frame, const Entry& entry, molang::Scope& scope, const Pose& pose,
+                                  const GeometryLibrary& models,
+                                  const entity::RenderControllerDef& controller) {
+        scope.UseArrays(controller.arrays);
+        std::string buffer;
+        const auto geoId = entry.geometries.find(controller.geometry.read(scope, buffer));
+        if (geoId == entry.geometries.end())
+            return;
+        const Geometry* geometry = models.Find(geoId->second);
         if (!geometry)
-            return frame;
-        const auto texPath = e->textures.find(AfterDot(textureRef));
-        const std::string mainTexture = texPath != e->textures.end() ? texPath->second : std::string();
+            return;
+        const auto texture = entry.textures.find(
+            controller.textures.empty() ? "default" : controller.textures.front().read(scope, buffer));
 
+        std::unordered_map<std::string_view, bool> visibility;
+        visibility.reserve(controller.parts.size());
+        for (const auto& [pattern, expr] : controller.parts) {
+            if (!expr)
+                continue;
+            const bool show = expr->Eval(scope).Truthy();
+            if (!pattern.contains('*')) {
+                visibility[pattern] = show;
+                continue;
+            }
+            for (const auto& bone : geometry->bones)
+                if (entity::policy::BoneMatches(pattern, bone.name))
+                    visibility[bone.name] = show;
+        }
+        glm::vec4 tint(1.0f);
+        if (controller.hasColor) {
+            for (int i = 0; i < 4; ++i) {
+                scope.thisValue = 1.0;
+                if (controller.color[i])
+                    tint[i] = static_cast<float>(controller.color[i]->Number(scope));
+            }
+        }
+        const bool bound = std::ranges::any_of(geometry->bones, [](const Bone& bone) {
+            return bone.parent < 0 && !bone.binding.empty();
+        });
         BuiltMesh mesh;
         BuildMesh(
             *geometry, pose,
             [&](const std::string& shortName) -> const Texture* {
-                const auto p = e->textures.find(shortName);
-                return p == e->textures.end() ? nullptr : TextureFor(p->second);
+                const auto p = entry.textures.find(shortName);
+                return p == entry.textures.end() ? nullptr : TextureFor(p->second);
             },
-            mesh);
-        if (!mesh.body.empty() && !mainTexture.empty()) {
-            Part body;
-            body.texture = mainTexture;
-            body.quads = std::move(mesh.body);
-            frame.parts.push_back(std::move(body));
+            mesh,
+            visibility.empty() ? BoneFilter() : [&](const std::string& bone) {
+                const auto it = visibility.find(bone);
+                return it == visibility.end() || it->second;
+            });
+        if (texture != entry.textures.end() && !texture->second.empty()) {
+            frame.valid = true;
+            if (!mesh.body.empty())
+                frame.parts.push_back({texture->second, std::move(mesh.body), bound, tint});
         }
         for (auto& extra : mesh.extras) {
-            const auto p = e->textures.find(extra.texture);
-            if (p == e->textures.end())
+            const auto p = entry.textures.find(extra.texture);
+            if (p == entry.textures.end())
                 continue;
-            Part part;
-            part.texture = p->second;
-            part.quads = std::move(extra.quads);
-            frame.parts.push_back(std::move(part));
+            frame.parts.push_back({p->second, std::move(extra.quads), bound, tint});
+            frame.valid = true;
         }
-        frame.glint = state.enchanted;
-        frame.valid = !frame.parts.empty();
-        return frame;
     }
 }

@@ -1,6 +1,6 @@
-#include "client/systems/renderer/gpu/SafeMode.hpp"
-#include "client/systems/renderer/gpu/RenderContext_rhi.hpp"
-#include "client/systems/renderer/gpu/CullWorkPolicy.hpp"
+#include "client/systems/renderer/gpu/device/SafeMode.hpp"
+#include "client/systems/renderer/gpu/context/RenderContextRhi.hpp"
+#include "client/systems/renderer/gpu/terrain/CullWorkPolicy.hpp"
 #include "client/systems/diagnostics/ProfileSettings.hpp"
 #include <bit>
 
@@ -48,9 +48,14 @@ namespace perlin {
         cloudTexture.height = clouds.height;
         cloudTexture.solid.assign(static_cast<size_t>(std::max(0, clouds.width)) * std::max(0, clouds.height),
                                   0);
-        if (clouds.pixels.size() >= cloudTexture.solid.size() * 4)
-            for (size_t i = 0; i < cloudTexture.solid.size(); i++)
+        cloudTexture.bedrockSolid.assign(cloudTexture.solid.size(), 0);
+        if (clouds.pixels.size() >= cloudTexture.solid.size() * 4) {
+            for (size_t i = 0; i < cloudTexture.solid.size(); i++) {
                 cloudTexture.solid[i] = clouds.pixels[i * 4 + 3] >= 10 ? 1 : 0;
+                cloudTexture.bedrockSolid[i] = clouds.pixels[i * 4] != 0;
+            }
+        }
+        ++cloudTextureRevision;
         cloudBuilt = false;
     }
 
@@ -69,6 +74,8 @@ namespace perlin {
     namespace {
         constexpr float kHalfPi = 1.57079632679489661923f;
         constexpr conduit::color_mask kRgbA = conduit::color_mask::all;
+        // Six quads, the first ones of the star indices.
+        constexpr uint32_t kBoxIndices = 36;
     }
     namespace {
         Texture HalfSize(const Texture& in) {
@@ -76,19 +83,24 @@ namespace perlin {
             out.width = std::max(1, in.width / 2);
             out.height = std::max(1, in.height / 2);
             out.pixels.resize(static_cast<size_t>(out.width) * out.height * 4);
-            for (int y = 0; y < out.height; y++)
-                for (int x = 0; x < out.width; x++)
-                    for (int c = 0; c < 4; c++) {
-                        int sum = 0;
-                        for (int dy = 0; dy < 2; dy++)
-                            for (int dx = 0; dx < 2; dx++) {
-                                const int sx = std::min(in.width - 1, x * 2 + dx),
-                                          sy = std::min(in.height - 1, y * 2 + dy);
-                                sum += in.pixels[(static_cast<size_t>(sy) * in.width + sx) * 4 + c];
-                            }
-                        out.pixels[(static_cast<size_t>(y) * out.width + x) * 4 + c] =
-                            static_cast<uint8_t>((sum + 2) / 4);
+            const size_t stride = static_cast<size_t>(in.width) * 4;
+            const size_t right = in.width > 1 ? 4 : 0, below = in.height > 1 ? stride : 0;
+            constexpr uint32_t everySecond = 0x00FF00FFu, half = 0x00020002u;
+            for (int y = 0; y < out.height; y++) {
+                const unsigned char* from = in.pixels.data() + static_cast<size_t>(y) * 2 * stride;
+                unsigned char* to = out.pixels.data() + static_cast<size_t>(y) * out.width * 4;
+                for (int x = 0; x < out.width; x++) {
+                    uint32_t low = half, high = half;
+                    for (const size_t at : {size_t{0}, right, below, below + right}) {
+                        uint32_t pixel;
+                        std::memcpy(&pixel, from + static_cast<size_t>(x) * 8 + at, 4);
+                        low += pixel & everySecond;
+                        high += (pixel >> 8) & everySecond;
                     }
+                    const uint32_t mean = ((low >> 2) & everySecond) | (((high >> 2) & everySecond) << 8);
+                    std::memcpy(to + static_cast<size_t>(x) * 4, &mean, 4);
+                }
+            }
             return out;
         }
 
@@ -128,27 +140,28 @@ namespace perlin {
             if (t.width <= 0 || t.height <= 0 ||
                 t.pixels.size() < static_cast<size_t>(t.width) * t.height * 4)
                 continue;
-            std::vector<Texture> chain;
-            chain.push_back(t);
-            while (chain.back().width > 1 || chain.back().height > 1) {
-                const Texture& last = chain.back();
-                const bool sheetSafe = (last.width / 3) % 2 == 0 && (last.height / 2) % 2 == 0;
-                if (!sheetSafe || chain.size() >= 12)
-                    break;
-                chain.push_back(HalfSize(last));
-            }
+            constexpr size_t maxLevels = 12;
+            std::vector<Texture> smaller;
+            for (const Texture* last = &t;
+                 (last->width > 1 || last->height > 1) && (last->width / 3) % 2 == 0 &&
+                 (last->height / 2) % 2 == 0 && smaller.size() + 1 < maxLevels;
+                 last = &smaller.back())
+                smaller.push_back(HalfSize(*last));
+            const size_t levels = smaller.size() + 1;
             if (!MakeTexture(customSkyTex[i], static_cast<uint32_t>(t.width), static_cast<uint32_t>(t.height),
-                             1, static_cast<uint32_t>(chain.size()), conduit::format::rgba8_unorm,
+                             1, static_cast<uint32_t>(levels), conduit::format::rgba8_unorm,
                              gpu::SamplerKind::LinearMipClamp, "custom sky")) {
                 Log("sky", "texture {}: {}x{} with {} mip(s) could not be created", i, t.width, t.height,
-                    chain.size());
+                    levels);
                 continue;
             }
-            Log("sky", "texture {}: {}x{}, {} mip(s) uploaded", i, t.width, t.height, chain.size());
-            for (size_t l = 0; l < chain.size(); l++)
-                gpu.WriteTexture(customSkyTex[i].handle, 0, 0, 0, static_cast<uint32_t>(chain[l].width),
-                                 static_cast<uint32_t>(chain[l].height), chain[l].pixels.data(), 0,
+            Log("sky", "texture {}: {}x{}, {} mip(s) uploaded", i, t.width, t.height, levels);
+            for (size_t l = 0; l < levels; l++) {
+                const Texture& level = l ? smaller[l - 1] : t;
+                gpu.WriteTexture(customSkyTex[i].handle, 0, 0, 0, static_cast<uint32_t>(level.width),
+                                 static_cast<uint32_t>(level.height), level.pixels.data(), 0,
                                  static_cast<uint32_t>(l));
+            }
             const std::vector<TextureVertex> verts = InsetSkyVertices(t.width, t.height);
             customSkyVb[i] = gpu.CreateStatic(verts.data(), verts.size() * sizeof(TextureVertex),
                                               conduit::buffer_usage::vertex, "custom sky vertices");
@@ -233,13 +246,11 @@ namespace perlin {
             const glm::mat4 pose = celestial * rotation;
             const conduit::buffer_handle box =
                 slot < customSkyVb.size() && customSkyVb[slot] ? customSkyVb[slot] : customSkyBox;
-            for (int side = 0; side < 6; side++) {
-                SetMatrix(glm::value_ptr(pose));
-                uni.Vec4("u_modulator", mod[0], mod[1], mod[2], mod[3]);
-                BindTexture("s_sky", customSkyTex[slot].handle, gpu::SamplerKind::LinearMipClamp);
-                Submit(View::World, s, {box, static_cast<uint64_t>(side) * 4 * sizeof(TextureVertex)}, &quad,
-                       conduit::index_type::u16, 0, 6);
-            }
+            SetMatrix(glm::value_ptr(pose));
+            uni.Vec4("u_modulator", mod[0], mod[1], mod[2], mod[3]);
+            BindTexture("s_sky", customSkyTex[slot].handle, gpu::SamplerKind::LinearMipClamp);
+            const Source quads{starIdx, 0};
+            Submit(View::World, s, {box, 0}, &quads, conduit::index_type::u16, 0, kBoxIndices);
         }
     }
 
@@ -256,10 +267,8 @@ namespace perlin {
             s.dstColor = conduit::blend_factor::inv_src_alpha;
             s.srcAlpha = conduit::blend_factor::one;
             s.dstAlpha = conduit::blend_factor::zero;
-            const Source quad{quadIdx, 0};
-            for (int face = 0; face < 6; face++)
-                Submit(View::World, s, {endSkyBox, static_cast<uint64_t>(face) * 4 * sizeof(TextureVertex)},
-                       &quad, conduit::index_type::u16, 0, 6);
+            const Source quads{starIdx, 0};
+            Submit(View::World, s, {endSkyBox, 0}, &quads, conduit::index_type::u16, 0, kBoxIndices);
         }
         if (frame.sky.customCount > 0) {
 
@@ -315,7 +324,7 @@ namespace perlin {
                    conduit::index_type::u16, 0, skyFanIndexCount);
         }
 
-        if (!javaActive && sky.sunrise[3] > 0.001f) {
+        if (!javaActive && !softwareRayTracing && sky.sunrise[3] > 0.001f) {
             glm::mat4 pose = glm::rotate(view, kHalfPi, glm::vec3(1.0f, 0.0f, 0.0f));
             const float flip = std::sin(sky.sunAngle) < 0.0f ? 3.14159265358979323846f : 0.0f;
             pose = glm::rotate(pose, flip + kHalfPi, glm::vec3(0.0f, 0.0f, 1.0f));
@@ -350,7 +359,7 @@ namespace perlin {
             BindTexture("s_sky", customSkyTex[index].handle, gpu::SamplerKind::PointClamp);
             return true;
         };
-        if (!javaActive && (sunTex.used || sky.sunTexture >= 0)) {
+        if (!javaActive && !softwareRayTracing && (sunTex.used || sky.sunTexture >= 0)) {
             matrix(body(sky.sunAngle, 30.0f));
             DrawState s = drawState(Program::Celestial, gpu::VertexLayout::Texture);
             if (!replaced(sky.sunTexture, sky.sunBlend, s)) {
@@ -360,7 +369,7 @@ namespace perlin {
             }
             Submit(skyView, s, {sunVerts, 0}, &quad, conduit::index_type::u16, 0, 6);
         }
-        if (!javaActive && (moonTex.used || sky.moonTexture >= 0)) {
+        if (!javaActive && !softwareRayTracing && (moonTex.used || sky.moonTexture >= 0)) {
             matrix(body(sky.moonAngle, 20.0f));
             DrawState s = drawState(Program::Celestial, gpu::VertexLayout::Texture);
             if (!replaced(sky.moonTexture, sky.moonBlend, s)) {
@@ -391,8 +400,60 @@ namespace perlin {
         SetMatrix(mvp);
     }
 
+    namespace {
+        // Faces of one shape and shade that turn the same side to the camera differ only in their position.
+        struct CloudFaceKind {
+            std::array<float, 10> shape;
+            std::array<glm::vec3, 2> normals;
+            std::array<std::vector<uint8_t>, 4> vertices;
+        };
+
+        void PackClouds(const std::vector<TextureVertex>& faces, const std::array<float, 4>& color,
+                        const float toward[3], uint8_t* out) {
+            constexpr std::array<uint32_t, 6> corners{0, 1, 2, 2, 3, 0};
+            constexpr uint32_t stride = gpu::kPackVertexBytes;
+            static_assert(gpu::kPos == 0 && gpu::kColor == sizeof(glm::vec3));
+            const glm::vec3 camera(toward[0], toward[1], toward[2]);
+            std::vector<CloudFaceKind> kinds;
+            size_t last = 0;
+            for (size_t first = 0; first + 4 <= faces.size(); first += 4, out += corners.size() * stride) {
+                const TextureVertex* v = &faces[first];
+                std::array<glm::vec3, 4> at;
+                for (size_t i = 0; i < 4; i++)
+                    at[i] = {v[i].x, v[i].y, v[i].z};
+                const glm::vec3 a = at[1] - at[0], b = at[2] - at[0], c = at[3] - at[0];
+                const std::array<float, 10> shape{a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, v->u};
+                if (last >= kinds.size() || kinds[last].shape != shape) {
+                    last = static_cast<size_t>(std::ranges::find(kinds, shape, &CloudFaceKind::shape) -
+                                               kinds.begin());
+                    if (last == kinds.size())
+                        kinds.push_back(
+                            {shape, {glm::cross(a, b), glm::cross(at[3] - at[2], at[0] - at[2])}, {}});
+                }
+                CloudFaceKind& kind = kinds[last];
+                const bool firstAway = glm::dot(kind.normals[0], camera - at[0]) < 0.0f;
+                const bool secondAway = glm::dot(kind.normals[1], camera - at[2]) < 0.0f;
+                std::vector<uint8_t>& vertices = kind.vertices[firstAway + secondAway * 2];
+                if (vertices.empty()) {
+                    std::array<UiVertex, 4> quad;
+                    for (size_t i = 0; i < 4; i++)
+                        quad[i] = {v[i].x, v[i].y, v[i].z, CloudColor(color, v[i].u), 0.0f, 0.0f};
+                    const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                    gpu::JavaPack::BuildVertices(quad.data(), quad.size(), corners.data(), corners.size(),
+                                                 identity, 0, 15, vertices, nullptr, toward);
+                }
+                for (size_t i = 0; i < corners.size(); i++) {
+                    std::memcpy(out + i * stride, &at[corners[i]], sizeof(glm::vec3));
+                    std::memcpy(out + i * stride + sizeof(glm::vec3),
+                                vertices.data() + i * stride + sizeof(glm::vec3), stride - sizeof(glm::vec3));
+                }
+            }
+        }
+    }
+
     void RenderContext_rhi::DrawClouds() {
-        if (javaActive)
+        // Built-in shader sky already integrates the block cloud volume.
+        if (javaActive || packActive)
             return;
         const CloudDraw& cloudsIn = frame.cloud;
         CloudDraw clouds = cloudsIn;
@@ -415,8 +476,8 @@ namespace perlin {
 
         const CloudFrame now =
             ComputeCloudFrame(frame.cameraPosition[0], frame.cameraPosition[1], frame.cameraPosition[2],
-                              clouds.height, clouds.gameTicks, cloudTexture);
-        const auto upload = [&](const CloudMesh& mesh, const CloudFrame& builtFor, bool fancy, int range) {
+                              clouds.height, clouds.gameTicks, cloudTexture, clouds.bedrock);
+        const auto upload = [&](CloudMesh&& mesh, const CloudFrame& builtFor, bool fancy, int range) {
             const uint32_t vertexCount = static_cast<uint32_t>(mesh.vertices.size());
             const uint32_t indexCount = static_cast<uint32_t>(mesh.indices.size());
             if (vertexCount > cloudVertexCapacity) {
@@ -428,14 +489,20 @@ namespace perlin {
             if (indexCount > cloudIndexCapacity) {
                 cloudIb.Destroy(gpu.Dev());
                 cloudIndexCapacity = indexCount + indexCount / 4;
+                cloudIndicesWritten = 0;
                 cloudIb.Create(gpu.Dev(), cloudIndexCapacity, sizeof(uint32_t), conduit::buffer_usage::index,
                                "cloud indices");
             }
             if (vertexCount && indexCount) {
                 gpu.WriteBuffer(cloudVb, 0, mesh.vertices.data(),
                                 static_cast<uint64_t>(vertexCount) * sizeof(TextureVertex));
-                gpu.WriteBuffer(cloudIb, 0, mesh.indices.data(),
-                                static_cast<uint64_t>(indexCount) * sizeof(uint32_t));
+                // Every cloud mesh has the same quad indices, only more or fewer of them.
+                if (indexCount > cloudIndicesWritten) {
+                    gpu.WriteBuffer(cloudIb, uint64_t{cloudIndicesWritten} * sizeof(uint32_t),
+                                    mesh.indices.data() + cloudIndicesWritten,
+                                    uint64_t{indexCount - cloudIndicesWritten} * sizeof(uint32_t));
+                    cloudIndicesWritten = indexCount;
+                }
             }
             cloudIndexCount = vertexCount && indexCount ? indexCount : 0;
             // Culling regenerates indices from the cell ranges; use it only when
@@ -443,10 +510,12 @@ namespace perlin {
             cloudCells.clear();
             if (!mesh.cells.empty() && indexCount == vertexCount / 4 * 6 &&
                 static_cast<uint64_t>(mesh.cells.back().firstFace) + mesh.cells.back().faceCount ==
-                    vertexCount / 4)
-                cloudCells = mesh.cells;
+                    vertexCount / 4) {
+                cloudCells = std::move(mesh.cells);
+                cloudBlocks = std::move(mesh.blocks);
+            }
             if (PackRunning())
-                cloudCpu = mesh;
+                cloudCpu = std::move(mesh);
             else
                 cloudCpu = {};
             cloudSerial++;
@@ -462,28 +531,32 @@ namespace perlin {
             cloudBuilt = true;
         };
         if (cloudJobRunning && cloudJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            const CloudMesh mesh = cloudJob.get();
+            auto mesh = cloudJob.get();
             cloudJobRunning = false;
-            upload(mesh, cloudJobFrame, clouds.fancy, clouds.rangeChunks);
+            if (cloudJobRevision == cloudTextureRevision && cloudJobFrame.position == now.position &&
+                cloudJobFrame.bedrock == now.bedrock && cloudJobFancy == clouds.fancy &&
+                cloudJobRange == clouds.rangeChunks)
+                upload(std::move(mesh), cloudJobFrame, cloudJobFancy, cloudJobRange);
         }
         const bool stale = !cloudBuilt || now.position != cloudBuiltFrame.position ||
-                           clouds.fancy != cloudBuiltFancy || clouds.rangeChunks != cloudBuiltRange;
+                           now.bedrock != cloudBuiltFrame.bedrock || clouds.fancy != cloudBuiltFancy ||
+                           clouds.rangeChunks != cloudBuiltRange;
         const bool moved = now.cellX != cloudBuiltFrame.cellX || now.cellZ != cloudBuiltFrame.cellZ;
-        if (stale) {
-            if (cloudJobRunning) {
-                cloudJob.wait();
-                cloudJobRunning = false;
-            }
-            upload(BuildCloudMesh(cloudTexture, now, clouds.fancy, clouds.rangeChunks), now, clouds.fancy,
-                   clouds.rangeChunks);
-        } else if (moved && !cloudJobRunning) {
+        // Keep drawing the last complete mesh while a replacement builds. Never
+        // block the frame on a job started with different settings or textures.
+        if ((stale || moved) && !cloudJobRunning) {
             cloudJobFrame = now;
+            cloudJobFancy = clouds.fancy;
+            cloudJobRange = clouds.rangeChunks;
+            cloudJobRevision = cloudTextureRevision;
             cloudJob = std::async(std::launch::async, [tex = cloudTexture, now, fancy = clouds.fancy,
                                                        range = clouds.rangeChunks] {
                 return BuildCloudMesh(tex, now, fancy, range);
             });
             cloudJobRunning = true;
         }
+        if (!cloudBuilt || cloudBuiltFrame.bedrock != now.bedrock)
+            return;
         if (!cloudIndexCount || !cloudVb.Buffer() || !cloudIb.Buffer())
             return;
 
@@ -499,10 +572,15 @@ namespace perlin {
         };
         const float cellDx =
             static_cast<float>(wrapDelta(now.cellX - cloudBuiltFrame.cellX, cloudTexture.width)) *
-            kCloudCellSize;
+            CloudCellSize(now.bedrock);
         const float cellDz =
             static_cast<float>(wrapDelta(now.cellZ - cloudBuiltFrame.cellZ, cloudTexture.height)) *
-            kCloudCellSize;
+            CloudCellSize(now.bedrock);
+        const auto visibleFaces = [&](const Frustum& frustum, float x, float y, float z) {
+            if (UpdateCloudView(cloudCpu.view, cloudBlocks, frustum, x, y, z, cloudVisible, now.bedrock))
+                cloudPackFaceRanges.clear();
+            return cloudCpu.view.faceCount;
+        };
         if (pack) {
             if (cloudCpu.vertices.empty())
                 return;
@@ -512,40 +590,27 @@ namespace perlin {
                                      -(now.zInCell + cellDz) + frame.cameraPosition[2]};
             const float local[3] = {frame.cameraPosition[0] - offset[0], frame.cameraPosition[1] - offset[1],
                                     frame.cameraPosition[2] - offset[2]};
-            const std::array<int, 3> side = {static_cast<int>(std::floor(local[0] / kCloudCellSize)),
-                                             local[1] < cloudMinY    ? 0
-                                             : local[1] <= cloudMaxY ? 1
-                                                                     : 2,
-                                             static_cast<int>(std::floor(local[2] / kCloudCellSize))};
+            const std::array<int, 3> side = {
+                static_cast<int>(std::floor(local[0] / CloudCellSize(now.bedrock))),
+                local[1] < cloudMinY    ? 0
+                : local[1] <= cloudMaxY ? 1
+                                        : 2,
+                static_cast<int>(std::floor(local[2] / CloudCellSize(now.bedrock)))};
             const std::array<float, 4> color = {clouds.color[0], clouds.color[1], clouds.color[2],
                                                 clouds.color[3]};
-            if (cloudPackSerial != cloudSerial || cloudPackSide != side || cloudPackColor != color ||
-                !cloudPackVb.Buffer()) {
-                static thread_local std::vector<UiVertex> verts;
-                static thread_local std::vector<uint8_t> packed;
-                verts.clear();
-                verts.reserve(cloudCpu.vertices.size());
-                const uint32_t a = static_cast<uint32_t>(std::clamp(color[3], 0.0f, 1.0f) * 255.0f + 0.5f);
-                for (const TextureVertex& v : cloudCpu.vertices) {
-                    const auto ch = [&](int i) {
-                        return static_cast<uint32_t>(std::clamp(color[i] * v.u, 0.0f, 1.0f) * 255.0f + 0.5f);
-                    };
-                    verts.push_back(
-                        {v.x, v.y, v.z, ch(0) | (ch(1) << 8) | (ch(2) << 16) | (a << 24), 0.0f, 0.0f});
-                }
-                const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-                gpu::JavaPack::BuildVertices(verts.data(), verts.size(), cloudCpu.indices.data(),
-                                             cloudCpu.indices.size(), identity, 0, 15, packed, nullptr,
-                                             local);
-                cloudPackCount = static_cast<uint32_t>(packed.size() / gpu::kPackVertexBytes);
+            if (cloudPackSerial != cloudSerial || cloudPackSide != side ||
+                !SameCloudColors(cloudPackColor, color) || !cloudPackVb.Buffer()) {
+                cloudPackCount = static_cast<uint32_t>(cloudCpu.vertices.size() / 4 * 6);
                 if (cloudPackCount > cloudPackCapacity || !cloudPackVb.Buffer()) {
                     cloudPackVb.Destroy(gpu.Dev());
                     cloudPackCapacity = std::max(cloudPackCount + cloudPackCount / 4, 64u);
                     cloudPackVb.Create(gpu.Dev(), cloudPackCapacity, gpu::kPackVertexBytes,
                                        conduit::buffer_usage::vertex, "pack cloud vertices");
                 }
-                if (cloudPackCount && cloudPackVb.Buffer())
-                    gpu.WriteBuffer(cloudPackVb, 0, packed.data(), packed.size());
+                if (cloudPackVb.Buffer())
+                    if (void* out =
+                            gpu.StageBuffer(cloudPackVb, 0, uint64_t{cloudPackCount} * gpu::kPackVertexBytes))
+                        PackClouds(cloudCpu.vertices, color, local, static_cast<uint8_t*>(out));
                 cloudPackSerial = cloudSerial;
                 cloudPackSide = side;
                 cloudPackColor = color;
@@ -562,21 +627,22 @@ namespace perlin {
             const Frustum cloudFrustum = Frustum::FromViewProjection(FromArray(frame.skyViewProjection));
             const float rel[3] = {offset[0] - frame.cameraPosition[0], offset[1] - frame.cameraPosition[1],
                                   offset[2] - frame.cameraPosition[2]};
-            if (!CloudMeshVisible(cloudFrustum, rel[0], rel[1], rel[2], cloudBuiltRange))
+            if (!CloudMeshVisible(cloudFrustum, rel[0], rel[1], rel[2], cloudBuiltRange, now.bedrock))
                 return;
             std::vector<std::pair<uint32_t, uint32_t>> ranges;
             if (cloudPackFaceAligned) {
-                const uint32_t kept =
-                    CloudCullBlocks(cloudCells, cloudFrustum, rel[0], rel[1], rel[2], cloudPackGrid);
-                if (!kept)
+                if (!visibleFaces(cloudFrustum, rel[0], rel[1], rel[2]))
                     return;
                 // Ranges share one binding; each costs only a draw call. Keep them
                 // when they skip at least a quarter of the faces.
                 constexpr size_t kMaxCloudRanges = 32;
                 const uint64_t totalFaces = cloudPackCount / 6;
-                const uint32_t covered =
-                    VisibleCloudFaceRanges(cloudCells, cloudPackGrid, kMaxCloudRanges, cloudPackFaceRanges);
-                if (static_cast<uint64_t>(covered) * 4 <= totalFaces * 3) {
+                if (cloudPackFaceRanges.empty())
+                    VisibleCloudFaceRanges(cloudCells, cloudVisible, kMaxCloudRanges, cloudPackFaceRanges);
+                uint64_t covered = 0;
+                for (const CloudFaceRange& r : cloudPackFaceRanges)
+                    covered += r.count;
+                if (covered * 4 <= totalFaces * 3) {
                     ranges.reserve(cloudPackFaceRanges.size());
                     for (const CloudFaceRange& r : cloudPackFaceRanges)
                         ranges.emplace_back(r.first * 6, r.count * 6);
@@ -602,21 +668,21 @@ namespace perlin {
         uint32_t indexCount = cloudIndexCount;
         if (!packActive) {
             const Frustum cloudFrustum = Frustum::FromViewProjection(FromArray(frame.skyViewProjection));
-            if (!CloudMeshVisible(cloudFrustum, offsetX, now.relativeBottomY, offsetZ, cloudBuiltRange))
+            if (!CloudMeshVisible(cloudFrustum, offsetX, now.relativeBottomY, offsetZ, cloudBuiltRange,
+                                  now.bedrock))
                 return;
             if (!cloudCells.empty()) {
-                const uint32_t kept = CloudCullBlocks(cloudCells, cloudFrustum, offsetX, now.relativeBottomY,
-                                                      offsetZ, cloudCullGrid);
+                const uint32_t kept = visibleFaces(cloudFrustum, offsetX, now.relativeBottomY, offsetZ);
                 if (!kept)
                     return;
                 // Compaction costs an index upload whenever the visible block set
                 // changes, so use it only when it removes at least a quarter.
                 const uint64_t keptIndices = static_cast<uint64_t>(kept) * 6;
                 if (keptIndices * 4 <= static_cast<uint64_t>(cloudIndexCount) * 3) {
-                    if (cloudCulledSerial != cloudSerial || cloudCulledState != cloudCullGrid.state) {
+                    if (cloudCulledSerial != cloudSerial || cloudCulledState != cloudVisible) {
                         cloudCulledScratch.clear();
                         cloudCulledScratch.reserve(static_cast<size_t>(keptIndices));
-                        AppendVisibleCloudIndices(cloudCells, cloudCullGrid, cloudCulledScratch);
+                        AppendVisibleCloudIndices(cloudCells, cloudVisible, cloudCulledScratch);
                         const auto count = static_cast<uint32_t>(cloudCulledScratch.size());
                         if (count > cloudCulledCapacity || !cloudCulledIb.Buffer()) {
                             if (cloudCulledIb.Buffer())
@@ -634,7 +700,7 @@ namespace perlin {
                                             static_cast<uint64_t>(count) * sizeof(uint32_t));
                             cloudCulledCount = count;
                             cloudCulledSerial = cloudSerial;
-                            cloudCulledState = cloudCullGrid.state;
+                            cloudCulledState = cloudVisible;
                         }
                     }
                     if (cloudCulledCount && cloudCulledSerial == cloudSerial) {
@@ -645,7 +711,7 @@ namespace perlin {
             }
         }
 
-        uni.Vec4("u_cloudOffset", offsetX, now.relativeBottomY, offsetZ, 0.0f);
+        uni.Vec4("u_cloudOffset", offsetX, now.relativeBottomY, offsetZ, CloudCellSize(now.bedrock));
         uni.Set("u_cloudColor", clouds.color, 4);
         SetMatrix(skyMvp);
         DrawState s = Base(Program::Cloud, true, true, conduit::compare_op::less_equal);

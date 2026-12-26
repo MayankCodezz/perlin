@@ -2,9 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
-#include <cstdio>
 #include <string_view>
+#include <utility>
 
 namespace perlin::ui {
     static bool BuiltinFormatCodeColor(char code, uint32_t& rgb);
@@ -20,6 +19,7 @@ namespace perlin::ui {
         return true;
     }
 
+    // The palette of the Bedrock client (Minecraft.Windows.exe), including the material colours g-v.
     static bool BuiltinFormatCodeColor(char code, uint32_t& rgb) {
         switch (std::tolower(static_cast<unsigned char>(code))) {
         case '0':
@@ -50,7 +50,7 @@ namespace perlin::ui {
             rgb = 0x555555;
             return true;
         case '9':
-            rgb = 0x447FFF;
+            rgb = 0x5555FF;
             return true;
         case 'a':
             rgb = 0x55FF55;
@@ -71,40 +71,40 @@ namespace perlin::ui {
             rgb = 0xFFFFFF;
             return true;
         case 'g':
-            rgb = 0xDDD605;
+            rgb = 0xDED605;
             return true;
         case 'h':
-            rgb = 0xD9CCB8;
+            rgb = 0xE3D4D1;
             return true;
         case 'i':
-            rgb = 0xA9B4B7;
+            rgb = 0xCECACA;
             return true;
         case 'j':
-            rgb = 0x8F727D;
+            rgb = 0x443A3B;
             return true;
         case 'm':
-            rgb = 0xEE222C;
+            rgb = 0x971607;
             return true;
         case 'n':
-            rgb = 0xC87363;
+            rgb = 0xB4684D;
             return true;
         case 'p':
-            rgb = 0xFFBF1E;
+            rgb = 0xDEB12D;
             return true;
         case 'q':
-            rgb = 0x13A045;
+            rgb = 0x11A036;
             return true;
         case 's':
-            rgb = 0x5FECFF;
+            rgb = 0x2CBAA8;
             return true;
         case 't':
-            rgb = 0x577BFF;
+            rgb = 0x21497B;
             return true;
         case 'u':
-            rgb = 0xB66CDD;
+            rgb = 0x9A5CC6;
             return true;
         case 'v':
-            rgb = 0xFF6A00;
+            rgb = 0xEC7214;
             return true;
         default:
             return false;
@@ -169,35 +169,47 @@ namespace perlin::ui {
 
     namespace {
 
-        size_t CodepointBytes(const std::string& s, size_t i) {
-            const unsigned char b = static_cast<unsigned char>(s[i]);
-            const size_t n = b < 0x80           ? 1
-                             : (b >> 5) == 0x6  ? 2
-                             : (b >> 4) == 0xE  ? 3
-                             : (b >> 3) == 0x1E ? 4
-                                                : 1;
-            return std::min(n, s.size() - i);
+        size_t CodepointBytes(const std::string& text, size_t offset) {
+            // Unknown codes still consume a complete character, or the remaining truncated bytes.
+            const auto lead = static_cast<unsigned char>(text[offset]);
+            size_t length = 1;
+            if ((lead & 0xe0) == 0xc0)
+                length = 2;
+            else if ((lead & 0xf0) == 0xe0)
+                length = 3;
+            else if ((lead & 0xf8) == 0xf0)
+                length = 4;
+            return std::min(length, text.size() - offset);
         }
 
-        bool IsSection(const std::string& s, size_t i) {
-            return i + 2 < s.size() && static_cast<unsigned char>(s[i]) == 0xC2 &&
-                   static_cast<unsigned char>(s[i + 1]) == 0xA7;
+        bool HasSectionSign(const std::string& text, size_t offset) {
+            return static_cast<unsigned char>(text[offset]) == 0xC2 &&
+                   static_cast<unsigned char>(text[offset + 1]) == 0xA7;
+        }
+
+        size_t PlainEnd(const std::string& text, size_t offset) {
+            while (offset < text.size() && text[offset] != '\xC2' && text[offset] != '\n' &&
+                   text[offset] != '\r')
+                ++offset;
+            return offset;
         }
     }
 
-    bool IsFormatCode(const std::string& text, size_t i) {
-        return IsSection(text, i);
+    bool IsFormatCode(const std::string& text, size_t offset) {
+        return offset + 2 < text.size() && HasSectionSign(text, offset);
     }
 
     std::string StripFormatCodes(const std::string& text) {
         std::string out;
         out.reserve(text.size());
         for (size_t i = 0; i < text.size();) {
-            if (IsSection(text, i)) {
+            if (IsFormatCode(text, i)) {
                 i += 2 + CodepointBytes(text, i + 2);
                 continue;
             }
-            out += text[i++];
+            const size_t end = std::min(text.find('\xC2', i + 1), text.size());
+            out.append(text, i, end - i);
+            i = end;
         }
         return out;
     }
@@ -207,6 +219,7 @@ namespace perlin::ui {
             static const char* const kClasses[] = {
                 "il!|'.,:;", "tI[] ", "fk<>(){}*\"",
                 "abcdeghjmnopqrsuvwxyz0123456789ABCDEFGHJKLMNOPQRSTUVWXYZ"};
+            // Preserve the process-wide xorshift32 sequence. Only replaceable glyphs advance it.
             static uint32_t state = 0x9E3779B9u;
             std::string out = in;
             for (char& c : out) {
@@ -228,7 +241,7 @@ namespace perlin::ui {
     std::vector<FormatRun> ParseFormatCodes(const std::string& text, bool breaks) {
         std::vector<FormatRun> runs;
         std::string chunk;
-        FormatState st;
+        FormatState style;
         std::string carry;
         const auto flush = [&](bool last = false) {
             if (chunk.empty())
@@ -243,26 +256,30 @@ namespace perlin::ui {
                 carry.clear();
             }
             FormatRun run;
-            run.text = st.obfuscated ? Scramble(chunk) : chunk;
-            run.hasColor = st.hasColor;
-            run.rgb = st.rgb;
-            run.bold = st.bold;
-            run.italic = st.italic;
-            run.strike = st.strike;
-            run.underline = st.underline;
+            run.text = style.obfuscated ? Scramble(chunk) : chunk;
+            run.hasColor = style.hasColor;
+            run.rgb = style.rgb;
+            run.bold = style.bold;
+            run.italic = style.italic;
+            run.strike = style.strike;
+            run.underline = style.underline;
             runs.push_back(std::move(run));
             chunk.clear();
         };
         for (size_t i = 0; i < text.size();) {
-            if (IsSection(text, i)) {
+            if (const size_t end = PlainEnd(text, i); end != i) {
+                chunk.append(text, i, end - i);
+                i = end;
+                continue;
+            }
+            if (IsFormatCode(text, i)) {
                 flush();
-                st.Apply(static_cast<unsigned char>(text[i + 2]));
+                style.Apply(static_cast<unsigned char>(text[i + 2]));
                 i += 2 + CodepointBytes(text, i + 2);
                 continue;
             }
 
-            if (i + 1 < text.size() && static_cast<unsigned char>(text[i]) == 0xC2 &&
-                static_cast<unsigned char>(text[i + 1]) == 0xA7) {
+            if (i + 1 < text.size() && HasSectionSign(text, i)) {
                 i += 2;
                 continue;
             }
@@ -272,9 +289,9 @@ namespace perlin::ui {
             if (c == '\n') {
                 if (breaks) {
                     flush();
-                    FormatRun br;
-                    br.lineBreak = true;
-                    runs.push_back(std::move(br));
+                    FormatRun lineBreak;
+                    lineBreak.lineBreak = true;
+                    runs.push_back(std::move(lineBreak));
                 } else
                     chunk += ' ';
                 continue;

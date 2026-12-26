@@ -1,5 +1,6 @@
 #pragma once
 #include "client/systems/javashaders/ProgramSet.hpp"
+#include "client/systems/javashaders/PassPolicy.hpp"
 
 #include <array>
 #include <cstdint>
@@ -67,6 +68,7 @@ namespace perlin::jshader {
         int dims = 2;
         int width = 1, height = 1, depth = 1;
         std::string internalFormat, pixelFormat, pixelType;
+        bool operator==(const CustomTexture&) const = default;
     };
 
     struct CustomImage {
@@ -109,6 +111,7 @@ namespace perlin::jshader {
         bool shadowFilterLinear[2] = {true, true};
         bool shadowMipmap[2] = {false, false};
         bool shadowColorLinear[2] = {true, true};
+        bool shadowColorMipmap[2] = {false, false};
         BufferFormat shadowColorFormat[2] = {BufferFormat::RGBA8, BufferFormat::RGBA8};
         bool shadowColorClear[2] = {true, true};
         float shadowColorClearColor[2][4] = {{1, 1, 1, 1}, {1, 1, 1, 1}};
@@ -130,7 +133,8 @@ namespace perlin::jshader {
         std::string shadowCulling = "true";
         std::string clouds = "default";
         std::string cloudShadow;
-        std::string particlesBeforeDeferred;
+        ParticleOrder particleOrder = ParticleOrder::Automatic;
+        bool separateEntityDraws = false;
         std::map<std::string, ProgramConfig> programs;
         std::vector<CustomTexture> textures;
         std::vector<CustomImage> images;
@@ -148,5 +152,6 @@ namespace perlin::jshader {
     PipelineConfig ParsePipelineConfig(ShaderPackInstance& pack);
 
     std::string ImageFormatQualifier(const std::string& internalFormat);
+    int ColorBufferIndex(const std::string& name);
     int GlEnumFromName(const std::string& name);
 }

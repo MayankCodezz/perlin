@@ -1,15 +1,15 @@
 #include "client/systems/renderer/gpu/terrain/Buffers.hpp"
 #include "world/level/chunk/ViewDistance.hpp"
-#include "client/systems/renderer/gpu/GpuTerrain.hpp"
-#include "client/systems/renderer/gpu/ActiveTerrainBuckets.hpp"
-#include "client/systems/renderer/gpu/ChunkChangeSet.hpp"
-#include "client/systems/renderer/gpu/RecordCompaction.hpp"
-#include "client/systems/renderer/gpu/TerrainWorkPolicy.hpp"
-#include "client/systems/renderer/gpu/TerrainRecordSummary.hpp"
-#include "client/systems/renderer/gpu/TerrainIndexPattern.hpp"
-#include "client/systems/renderer/gpu/SubmissionPlanning.hpp"
-#include "client/systems/renderer/gpu/NearStreamPlan.hpp"
-#include "client/systems/renderer/gpu/DepthPyramidPlan.hpp"
+#include "client/systems/renderer/gpu/terrain/GpuTerrain.hpp"
+#include "client/systems/renderer/gpu/terrain/ActiveTerrainBuckets.hpp"
+#include "client/systems/renderer/gpu/terrain/ChunkChangeSet.hpp"
+#include "client/systems/renderer/gpu/terrain/RecordCompaction.hpp"
+#include "client/systems/renderer/gpu/terrain/TerrainWorkPolicy.hpp"
+#include "client/systems/renderer/gpu/terrain/TerrainRecordSummary.hpp"
+#include "client/systems/renderer/gpu/terrain/TerrainIndexPattern.hpp"
+#include "client/systems/renderer/gpu/device/SubmissionPlanning.hpp"
+#include "client/systems/renderer/gpu/terrain/NearStreamPlan.hpp"
+#include "client/systems/renderer/gpu/terrain/DepthPyramidPlan.hpp"
 
 #include "util/Env.hpp"
 #include "util/Log.hpp"
@@ -99,7 +99,7 @@ namespace perlin::gpu {
     }
 
     void GpuTerrain::SkipSelection() {
-        occlusionTuner.Reset();
+        occlusionTuner.CancelTrial();
         occlusionProbe.Reset();
         // The next GPU frame rebuilds from the authoritative mesh store;
         // do not accumulate an unbounded edit history while CPU selection runs.
@@ -149,7 +149,9 @@ namespace perlin::gpu {
             }
             layoutDirty = true;
         }
-        if (!dirtyRanges.empty()) {
+        const bool recordChanges = !dirtyRanges.empty();
+        if (recordChanges) {
+            nearPlan.Invalidate();
             std::ranges::sort(dirtyRanges);
             uint32_t from = dirtyRanges[0].first, to = from + dirtyRanges[0].second;
             for (size_t i = 1; i < dirtyRanges.size(); i++) {
@@ -188,10 +190,8 @@ namespace perlin::gpu {
                 return false;
         if (graphPipeline && chunkTableDirty)
             UploadChunkTable();
-        if (in.caveCulling && caveBuilt != meshes->CaveEpoch()) {
+        if (in.caveCulling && (cavePending || caveBuilt != meshes->CaveEpoch()))
             UploadCave();
-            caveBuilt = meshes->CaveEpoch();
-        }
         // Estimate visible work, not the entire resident terrain (which may
         // mostly be behind the camera). Amortize the CPU probe across frames.
         if (in.adaptiveOcclusion && in.occlusion) {
@@ -223,6 +223,8 @@ namespace perlin::gpu {
             scene.width = in.depthWidth;
             scene.height = in.depthHeight;
             scene.radius = in.cullRadius;
+            scene.work = in.adaptiveOcclusion ? candidateIndices : liveRecords;
+            scene.adaptive = in.adaptiveOcclusion;
             scene.faces = in.faceCull;
             scene.cave = in.caveCulling;
         }
@@ -241,11 +243,21 @@ namespace perlin::gpu {
         // once there are enough records to create significant depth overdraw.
         nearFirst = highWater >= 512 &&
                     (api == conduit::api::d3d12 || api == conduit::api::vulkan || api == conduit::api::none);
-        // Skip near/far submissions that cannot receive a command this frame.
-        if (nearFirst)
-            nearPlan.Build(std::span<const Record>(mirror.data(), std::min<size_t>(highWater, mirror.size())),
-                           in.camera, bucketCount, static_cast<uint32_t>(kLayers.size()),
-                           static_cast<uint32_t>(LayerSlot(RenderLayer::Solid)));
+        // Rebuild bounds only when records or the bucket layout change. Keep
+        // the GPU's own section tests authoritative; reject only empty streams.
+        const auto records =
+            std::span<const Record>(mirror.data(), std::min<size_t>(highWater, mirror.size()));
+        const auto layers = static_cast<uint32_t>(kLayers.size());
+        const auto solid = static_cast<uint32_t>(LayerSlot(RenderLayer::Solid));
+        static const bool bucketFrustum = !PERLIN_ENV("PERLIN_NO_BUCKET_FRUSTUM");
+        if (recordChanges || !bucketFrustum) {
+            nearPlan.BuildUncached(records, entries, in.camera, bucketCount, layers, solid, nearFirst);
+        } else {
+            if (!nearPlan.Matches(records.size(), bucketCount, layers, solid))
+                nearPlan.Rebuild(entries, records.size(), bucketCount, layers, solid);
+            nearPlan.Update(records, in.camera, nearFirst, in.frustum.planes);
+            nearPlan.UpdateCommandBounds(records);
+        }
         if (groupsDirty)
             RebuildGroups();
         frameSlot = gpu->FrameSlot();
@@ -336,12 +348,17 @@ namespace perlin::gpu {
             {commandsShadow, conduit::state::indirect_argument, conduit::state::shader_write},
         };
         list.barrier({}, toClear);
-        list.fill_buffer(counts, 0, uint64_t{bucketCount} * 4 * 4, 0);
+        // Clear through the highest counter stream consumed by this frame.
+        const uint64_t streams = nearFirst ? 4u : shadowPending ? 3u : occluding ? 2u : 1u;
+        list.fill_buffer(counts, 0, uint64_t{bucketCount} * streams * sizeof(uint32_t), 0);
         const conduit::buffer_barrier toWrite[] = {
             {counts, conduit::state::copy_dst, conduit::state::shader_write},
         };
         list.barrier({}, toWrite);
-        list.uav_barrier(visibility);
+        // Only occlusion mode reads or modifies visibility history. The next
+        // history consumer still orders itself after the last writer.
+        if (occluding)
+            list.uav_barrier(visibility);
         CullPush push{occluding ? 1u : 0u, bucketCount, 0u, chunkRows};
         push.pad0 = commandCapacity;
         const bool usedGraph = graphPipeline && chunkRows;
@@ -461,7 +478,10 @@ namespace perlin::gpu {
         const int li = LayerSlot(layer);
         if (!prepared || !shadowPending || li < 0)
             return;
+        static const bool bucketFrustum = !PERLIN_ENV("PERLIN_NO_BUCKET_FRUSTUM");
         for (uint32_t b : activeBuckets[static_cast<size_t>(li)]) {
+            if (bucketFrustum && !nearPlan.MayDrawInPlanes(b, shadowPlanes))
+                continue;
             Draw d;
             d.page = b / static_cast<uint32_t>(kLayers.size());
             d.commandOffset = uint64_t{bucketBase[b]} * kCommandBytes;
@@ -479,13 +499,15 @@ namespace perlin::gpu {
         const bool split = nearFirst && !late && layer == RenderLayer::Solid;
         const auto append = [&](bool nearStream) {
             for (uint32_t b : activeBuckets[static_cast<size_t>(li)]) {
-                if (split && !(nearStream ? nearPlan.Near(b) : nearPlan.Far(b)))
+                if (!nearPlan.MayDraw(b) || (split && !(nearStream ? nearPlan.Near(b) : nearPlan.Far(b))))
                     continue;
                 Draw d;
                 d.page = b / static_cast<uint32_t>(kLayers.size());
                 d.commandOffset =
                     (uint64_t{bucketBase[b]} + (nearStream ? commandCapacity : 0u)) * kCommandBytes;
                 d.maxDraws = submission::DrawBound(bucketNeed[b], bucketCap[b]);
+                if (split)
+                    d.maxDraws = nearPlan.CommandLimit(b, nearStream, d.maxDraws);
                 d.countOffset = (uint64_t{nearStream ? 3u * bucketCount : late ? bucketCount : 0u} + b) * 4;
                 out.push_back(d);
             }
@@ -522,40 +544,46 @@ namespace perlin::gpu {
         }
         const int camX = static_cast<int>(std::floor(in.camera[0] / 16.0f));
         const int camZ = static_cast<int>(std::floor(in.camera[2] / 16.0f));
-        for (uint32_t i = 0; i < highWater; i++) {
-            const Record& r = mirror[i];
-            if (r.bucket == ~0u)
+        for (const auto& [key, e] : entries) {
+            if (!e.size)
                 continue;
-            if (!(r.flags & kFlagLod) && in.cullRadius > 0) {
-                if (!InJavaViewDistance(camX, camZ, r.chunkX, r.chunkZ, in.cullRadius))
+            if (!key.lod && in.cullRadius > 0 &&
+                !InJavaViewDistance(camX, camZ, mirror[e.start].chunkX, mirror[e.start].chunkZ,
+                                    in.cullRadius))
+                continue;
+            const uint8_t planes =
+                FrustumPlaneMask(in.frustum.planes, e.lo[0], e.lo[1], e.lo[2], e.hi[0], e.hi[1], e.hi[2]);
+            if (planes == kFrustumOutside)
+                continue;
+            for (const Record& r : std::span(mirror).subspan(e.start, e.size)) {
+                if (in.caveCulling && r.caveSlot < bySlot.size() && r.caveBit < 32 &&
+                    !(bySlot[r.caveSlot] & (1u << r.caveBit)))
                     continue;
-            }
-            if (in.caveCulling && r.caveSlot < bySlot.size() && r.caveBit < 32 &&
-                !(bySlot[r.caveSlot] & (1u << r.caveBit)))
-                continue;
-            if (!in.frustum.Visible(r.minX, r.minY, r.minZ, r.maxX, r.maxY, r.maxZ))
-                continue;
-            const uint32_t mask = faces ? VisibleFaces(r, in.camera, kFaceMargin) : 0x7Fu;
-            if (!countCommands) {
-                uint64_t visible = TerrainRecordTotal(r.flags);
-                if (!visible || (TerrainRecordMask(r.flags) & mask) != TerrainRecordMask(r.flags)) {
-                    visible = 0;
-                    for (uint32_t g = 0; g < kFaceGroups; ++g)
-                        if (mask & (1u << g))
-                            visible += r.faces[g];
+                if (!FrustumVisibleMasked(in.frustum.planes, planes, r.minX, r.minY, r.minZ, r.maxX, r.maxY,
+                                          r.maxZ))
+                    continue;
+                const uint32_t mask = faces ? VisibleFaces(r, in.camera, kFaceMargin) : 0x7Fu;
+                if (!countCommands) {
+                    uint64_t visible = TerrainRecordTotal(r.flags);
+                    if (!visible || (TerrainRecordMask(r.flags) & mask) != TerrainRecordMask(r.flags)) {
+                        visible = 0;
+                        for (uint32_t g = 0; g < kFaceGroups; ++g)
+                            if (mask & (1u << g))
+                                visible += r.faces[g];
+                    }
+                    out.indices += visible;
+                    out.sections += visible != 0;
+                    continue;
                 }
-                out.indices += visible;
-                out.sections += visible != 0;
-                continue;
-            }
-            uint32_t first[4], count[4];
-            const uint32_t runs = Runs(r, mask, first, count);
-            if (!runs)
-                continue;
-            out.sections++;
-            for (uint32_t k = 0; k < runs; k++) {
-                out.commands += localIndices ? LocalRunCount(count[k]) : 1;
-                out.indices += count[k];
+                uint32_t first[4], count[4];
+                const uint32_t runs = Runs(r, mask, first, count);
+                if (!runs)
+                    continue;
+                out.sections++;
+                for (uint32_t k = 0; k < runs; k++) {
+                    out.commands += localIndices ? LocalRunCount(count[k]) : 1;
+                    out.indices += count[k];
+                }
             }
         }
         return out;

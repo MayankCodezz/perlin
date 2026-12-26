@@ -17,17 +17,19 @@ namespace perlin::jshader {
         std::string name;
         int slot = 0;
         bool shadow = false;
+        std::string type;
     };
 
     struct RhiProgram {
         bool ok = false;
         std::string error;
         RhiShaderKind kind = RhiShaderKind::SpirV;
-        std::vector<uint8_t> vertex, fragment;
+        std::vector<uint8_t> vertex, fragment, tessControl, tessEvaluation, geometry;
         std::vector<RhiSampler> samplers;
 
         std::vector<std::string> images;
         int uniformRegs = 0;
+        uint32_t fullOutputs = 0;
         std::string vertexSource, fragmentSource;
     };
 
@@ -46,7 +48,7 @@ namespace perlin::jshader {
 
     RhiCompute BuildRhiCompute(const ComputeResult& program, RhiShaderKind kind, const DxbcCompiler& dxbc);
 
-    DxbcCompiler SystemDxbcCompiler();
+    DxbcCompiler SystemDxbcCompiler(bool modern = false);
 
     std::string
     MergeHlslSamplers(const std::string& hlsl,

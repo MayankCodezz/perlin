@@ -7,6 +7,7 @@
 #include <iterator>
 #include "client/systems/javashaders/RhiBackend.hpp"
 
+#include "client/systems/javashaders/FullOutputs.hpp"
 #include "client/systems/javashaders/GlslangBridge.hpp"
 #include "client/systems/javashaders/WebGpuTranslator.hpp"
 #include "util/FileIo.hpp"
@@ -26,15 +27,19 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3dcompiler.h>
+#ifdef PERLIN_RUNTIME_DXC
+#include <dxcapi.h>
+#include <wrl/client.h>
+#endif
 #endif
 
 namespace perlin::jshader {
-    void MatchStageInterface(std::string& vs, std::string& ps);
+    void MatchStageInterface(std::string& vs, std::string& ps, bool pad = true);
     namespace {
         constexpr uint32_t kMslImageBase = 96, kMslStorageBufferBase = 10;
 
-        bool CrossHlsl(const std::vector<uint32_t>& spirv, Stage stage, std::string& out,
-                       std::string& error) {
+        bool CrossHlsl(const std::vector<uint32_t>& spirv, Stage stage, std::string& out, std::string& error,
+                       const std::vector<uint32_t>* tessOther = nullptr, uint32_t patchControlPoints = 0) {
             try {
                 spirv_cross::CompilerHLSL c(spirv);
                 const spirv_cross::ShaderResources res = c.get_shader_resources();
@@ -53,6 +58,24 @@ namespace perlin::jshader {
                 h.point_size_compat = true;
                 h.point_coord_compat = true;
                 h.flatten_matrix_vertex_input_semantics = false;
+                if (stage == Stage::TessControl && tessOther) {
+                    // GLSL stores domain, spacing and winding on the evaluation module;
+                    // HLSL needs them on the hull entry point instead.
+                    spirv_cross::Compiler evaluation(*tessOther);
+                    const auto& modes = evaluation.get_execution_mode_bitset();
+                    for (const auto mode :
+                         {spv::ExecutionModeTriangles, spv::ExecutionModeQuads, spv::ExecutionModeIsolines,
+                          spv::ExecutionModeSpacingEqual, spv::ExecutionModeSpacingFractionalEven,
+                          spv::ExecutionModeSpacingFractionalOdd, spv::ExecutionModeVertexOrderCw,
+                          spv::ExecutionModeVertexOrderCcw, spv::ExecutionModePointMode}) {
+                        if (modes.get(mode))
+                            c.set_execution_mode(mode);
+                    }
+                    h.tess_input_control_points = patchControlPoints;
+                    h.tess_domain_origin_lower_left = true;
+                } else if (stage == Stage::TessEvaluation) {
+                    c.set_execution_mode(spv::ExecutionModeOutputVertices, patchControlPoints);
+                }
                 c.set_hlsl_options(h);
                 out = c.compile();
                 for (size_t at = out.find("IsHelperLane()"); at != std::string::npos;
@@ -168,12 +191,23 @@ namespace perlin::jshader {
             result.error = "program did not transform";
             return result;
         }
+        result.fullOutputs = FullOutputs(program);
+        if (program.geometryEnabled && kind != RhiShaderKind::SpirV && kind != RhiShaderKind::Dxbc &&
+            kind != RhiShaderKind::Hlsl) {
+            result.error = "Java geometry requires native SPIR-V or HLSL geometry support";
+            return result;
+        }
+        if (program.tessellated && kind != RhiShaderKind::SpirV && kind != RhiShaderKind::Dxbc &&
+            kind != RhiShaderKind::Hlsl) {
+            result.error = "Java tessellation requires native SPIR-V or HLSL tessellation support";
+            return result;
+        }
         if (kind == RhiShaderKind::Dxbc && !dxbc) {
             result.error = "no HLSL compiler available";
             return result;
         }
         std::map<std::string, RhiSampler> samplers;
-        for (const StageResult* st : {&program.vertex, &program.fragment})
+        for (const StageResult* st : program.Stages())
             for (const SamplerDecl& s : st->samplers) {
                 if (s.image) {
 
@@ -185,6 +219,7 @@ namespace perlin::jshader {
                 r.name = s.name;
                 r.slot = s.binding;
                 r.shadow = s.type.contains("Shadow");
+                r.type = s.type;
                 samplers[s.name] = r;
             }
         for (const auto& kv : samplers)
@@ -195,62 +230,167 @@ namespace perlin::jshader {
         std::string* sources[2] = {&result.vertexSource, &result.fragmentSource};
         std::set<std::string> declaredNames, usedNames;
         bool namesKnown = true;
-        for (int i = 0; i < 2; i++) {
-            const bool fragment = i == 1;
-            std::vector<uint32_t> spirv;
+        if (program.tessellated) {
+            std::array<std::vector<uint32_t>, 4> spirv;
             std::string log;
-            if (!CompileToSpirv(stages[i]->glsl, stages[i]->stage, spirv, log)) {
-                result.error =
-                    std::string(fragment ? "fragment" : "vertex") + " shader failed to compile: " + log;
+            if (!CompileTessellationToSpirv(program, spirv, log)) {
+                result.error = "four-stage tessellation compilation/link failed: " + log;
                 return result;
             }
-            if (!SamplerNames(spirv, declaredNames, usedNames))
-                namesKnown = false;
-            if (kind == RhiShaderKind::SpirV) {
-                *outputs[i] = Bytes(spirv);
-                continue;
-            }
-            if (kind == RhiShaderKind::Wgsl) {
-                std::string text, error;
-                if (!SpirvToWgsl(spirv, text, error)) {
-                    result.error = std::string(fragment ? "fragment" : "vertex") + " WGSL: " + error;
+            std::vector<uint8_t>* tessOutputs[] = {&result.vertex, &result.tessControl,
+                                                   &result.tessEvaluation, &result.fragment};
+            const Stage types[] = {Stage::Vertex, Stage::TessControl, Stage::TessEvaluation, Stage::Fragment};
+            std::array<std::string, 4> hlsl;
+            for (size_t i = 0; i < spirv.size(); ++i) {
+                if (!SamplerNames(spirv[i], declaredNames, usedNames))
+                    namesKnown = false;
+                if (kind == RhiShaderKind::SpirV) {
+                    *tessOutputs[i] = Bytes(spirv[i]);
+                    continue;
+                }
+                if (!CrossHlsl(spirv[i], types[i], hlsl[i], log, i == 1 ? &spirv[2] : nullptr,
+                               program.patchControlPoints)) {
+                    result.error =
+                        "tessellation pipeline stage " + std::to_string(i) + " HLSL conversion: " + log;
                     return result;
                 }
-                *sources[i] = text;
-                outputs[i]->assign(text.begin(), text.end());
-                continue;
+                // Keep the hull shader's explicit unroll: its generated patch-constant
+                // function replays the control-point invocations with constant indices.
+                if (i != 1)
+                    for (size_t at = hlsl[i].find("[unroll]"); at != std::string::npos;
+                         at = hlsl[i].find("[unroll]", at))
+                        hlsl[i].erase(at, 8);
+                for (size_t at = hlsl[i].find(".SampleCmp("); at != std::string::npos;
+                     at = hlsl[i].find(".SampleCmp(", at))
+                    hlsl[i].replace(at, 11, ".SampleCmpLevelZero(");
             }
-            if (kind == RhiShaderKind::Msl) {
-                std::string msl, err;
-                if (!CrossMsl(spirv, stages[i]->stage, msl, err)) {
-                    result.error = std::string(fragment ? "fragment" : "vertex") +
-                                   " shader conversion to MSL failed: " + err;
-                    return result;
+            if (kind != RhiShaderKind::SpirV) {
+                // Patch constants are separate from the control-point interface.
+                // Do not synthesize output assignments inside the hull/domain entry points.
+                for (size_t i = 0; i + 1 < hlsl.size(); ++i)
+                    MatchStageInterface(hlsl[i], hlsl[i + 1], false);
+                for (size_t i = 0; i < hlsl.size(); ++i) {
+                    if (kind == RhiShaderKind::Hlsl) {
+                        tessOutputs[i]->assign(hlsl[i].begin(), hlsl[i].end());
+                        continue;
+                    }
+                    if (!dxbc(hlsl[i], types[i], *tessOutputs[i], log)) {
+                        result.error =
+                            "tessellation pipeline stage " + std::to_string(i) + " DXBC compilation: " + log;
+                        return result;
+                    }
                 }
-                *sources[i] = msl;
-                outputs[i]->assign(msl.begin(), msl.end());
-                continue;
+                result.vertexSource = std::move(hlsl.front());
+                result.fragmentSource = std::move(hlsl.back());
             }
-            std::string hlsl, err;
-            if (!CrossHlsl(spirv, stages[i]->stage, hlsl, err)) {
-                result.error =
-                    std::string(fragment ? "fragment" : "vertex") + " shader conversion failed: " + err;
+        } else if (program.geometryEnabled) {
+            std::array<std::vector<uint32_t>, 3> spirv;
+            std::string log;
+            if (!CompileGeometryToSpirv(program, spirv, log)) {
+                result.error = "three-stage geometry compilation/link failed: " + log;
                 return result;
             }
-
-            int unrolled = 0;
-            for (size_t at = hlsl.find("[unroll]"); at != std::string::npos; at = hlsl.find("[unroll]", at)) {
-                hlsl.replace(at, 8, "");
-                unrolled++;
+            std::vector<uint8_t>* output[] = {&result.vertex, &result.geometry, &result.fragment};
+            const Stage types[] = {Stage::Vertex, Stage::Geometry, Stage::Fragment};
+            std::string hlsl[3];
+            for (size_t i = 0; i < spirv.size(); ++i) {
+                if (!SamplerNames(spirv[i], declaredNames, usedNames))
+                    namesKnown = false;
+                if (kind == RhiShaderKind::SpirV) {
+                    *output[i] = Bytes(spirv[i]);
+                    continue;
+                }
+                if (!CrossHlsl(spirv[i], types[i], hlsl[i], log)) {
+                    result.error =
+                        "geometry pipeline stage " + std::to_string(i) + " HLSL conversion: " + log;
+                    return result;
+                }
+                for (size_t at = hlsl[i].find("[unroll]"); at != std::string::npos;
+                     at = hlsl[i].find("[unroll]", at))
+                    hlsl[i].erase(at, 8);
+                for (size_t at = hlsl[i].find(".SampleCmp("); at != std::string::npos;
+                     at = hlsl[i].find(".SampleCmp(", at))
+                    hlsl[i].replace(at, 11, ".SampleCmpLevelZero(");
             }
-            if (unrolled && std::getenv("JSHADER_TRACE"))
-                std::fprintf(stderr, "[jshader] dropped %d unroll attributes from the %s shader\n", unrolled,
-                             fragment ? "pixel" : "vertex");
+            if (kind == RhiShaderKind::Dxbc || kind == RhiShaderKind::Hlsl) {
+                // Link semantic ordering to each immediate producer, not vertex -> fragment.
+                MatchStageInterface(hlsl[0], hlsl[1]);
+                // Do not pad missing geometry outputs by inserting a return assignment:
+                // geometry emits vertices into a stream, not a returned struct.
+                MatchStageInterface(hlsl[1], hlsl[2], false);
+                for (size_t i = 0; i < spirv.size(); ++i) {
+                    if (kind == RhiShaderKind::Hlsl) {
+                        output[i]->assign(hlsl[i].begin(), hlsl[i].end());
+                        continue;
+                    }
+                    if (!dxbc(hlsl[i], types[i], *output[i], log)) {
+                        result.error =
+                            "geometry pipeline stage " + std::to_string(i) + " DXBC compilation: " + log;
+                        return result;
+                    }
+                }
+                result.vertexSource = std::move(hlsl[0]);
+                result.fragmentSource = std::move(hlsl[2]);
+            }
+        } else {
+            for (int i = 0; i < 2; i++) {
+                const bool fragment = i == 1;
+                std::vector<uint32_t> spirv;
+                std::string log;
+                if (!CompileToSpirv(stages[i]->glsl, stages[i]->stage, spirv, log)) {
+                    result.error =
+                        std::string(fragment ? "fragment" : "vertex") + " shader failed to compile: " + log;
+                    return result;
+                }
+                if (!SamplerNames(spirv, declaredNames, usedNames))
+                    namesKnown = false;
+                if (kind == RhiShaderKind::SpirV) {
+                    *outputs[i] = Bytes(spirv);
+                    continue;
+                }
+                if (kind == RhiShaderKind::Wgsl) {
+                    std::string text, error;
+                    if (!SpirvToWgsl(spirv, text, error)) {
+                        result.error = std::string(fragment ? "fragment" : "vertex") + " WGSL: " + error;
+                        return result;
+                    }
+                    *sources[i] = text;
+                    outputs[i]->assign(text.begin(), text.end());
+                    continue;
+                }
+                if (kind == RhiShaderKind::Msl) {
+                    std::string msl, err;
+                    if (!CrossMsl(spirv, stages[i]->stage, msl, err)) {
+                        result.error = std::string(fragment ? "fragment" : "vertex") +
+                                       " shader conversion to MSL failed: " + err;
+                        return result;
+                    }
+                    *sources[i] = msl;
+                    outputs[i]->assign(msl.begin(), msl.end());
+                    continue;
+                }
+                std::string hlsl, err;
+                if (!CrossHlsl(spirv, stages[i]->stage, hlsl, err)) {
+                    result.error =
+                        std::string(fragment ? "fragment" : "vertex") + " shader conversion failed: " + err;
+                    return result;
+                }
 
-            for (size_t at = hlsl.find(".SampleCmp("); at != std::string::npos;
-                 at = hlsl.find(".SampleCmp(", at))
-                hlsl.replace(at, 11, ".SampleCmpLevelZero(");
-            *sources[i] = hlsl;
+                int unrolled = 0;
+                for (size_t at = hlsl.find("[unroll]"); at != std::string::npos;
+                     at = hlsl.find("[unroll]", at)) {
+                    hlsl.replace(at, 8, "");
+                    unrolled++;
+                }
+                if (unrolled && std::getenv("JSHADER_TRACE"))
+                    std::fprintf(stderr, "[jshader] dropped %d unroll attributes from the %s shader\n",
+                                 unrolled, fragment ? "pixel" : "vertex");
+
+                for (size_t at = hlsl.find(".SampleCmp("); at != std::string::npos;
+                     at = hlsl.find(".SampleCmp(", at))
+                    hlsl.replace(at, 11, ".SampleCmpLevelZero(");
+                *sources[i] = hlsl;
+            }
         }
         if (std::getenv("JSHADER_SAMPLER_DEBUG")) {
             std::string d, u;
@@ -267,7 +407,8 @@ namespace perlin::jshader {
                                                      return !NamedIn(usedNames, r.name);
                                                  }),
                                   result.samplers.end());
-        if (kind == RhiShaderKind::Hlsl || kind == RhiShaderKind::Dxbc) {
+        if (!program.geometryEnabled && !program.tessellated &&
+            (kind == RhiShaderKind::Hlsl || kind == RhiShaderKind::Dxbc)) {
             MatchStageInterface(result.vertexSource, result.fragmentSource);
             for (int i = 0; i < 2; i++) {
                 const bool fragment = i == 1;
@@ -308,6 +449,7 @@ namespace perlin::jshader {
             r.name = s.name;
             r.slot = s.binding;
             r.shadow = s.type.contains("Shadow");
+            r.type = s.type;
             result.samplers.push_back(r);
         }
         std::vector<uint32_t> spirv;
@@ -345,7 +487,7 @@ namespace perlin::jshader {
         return result;
     }
 
-    void MatchStageInterface(std::string& vs, std::string& ps) {
+    void MatchStageInterface(std::string& vs, std::string& ps, bool pad) {
         auto body = [](const std::string& src, const char* structName, size_t& b, size_t& e) {
             b = src.find(std::string("struct ") + structName);
             if (b == std::string::npos)
@@ -378,7 +520,7 @@ namespace perlin::jshader {
             add += "    " + decl + " : " + sem + ";\n";
             init += "    stage_output." + decl.substr(sp + 1) + " = (" + decl.substr(0, sp) + ")0;\n";
         }
-        if (!add.empty()) {
+        if (pad && !add.empty()) {
             vs.insert(ve, add);
             size_t ret = vs.rfind("return stage_output;");
             if (ret == std::string::npos)
@@ -462,138 +604,218 @@ namespace perlin::jshader {
         ps.replace(pb + 1, pe - pb - 1, rebuilt);
     }
 
-    DxbcCompiler SystemDxbcCompiler() {
-#ifdef _WIN32
-        return
-            [](const std::string& hlsl, Stage stage, std::vector<uint8_t>& dxbc, std::string& error) -> bool {
-                const bool fragment = stage == Stage::Fragment;
-#ifdef PERLIN_UWP
-                static pD3DCompile compile = &D3DCompile;
-#else
-                static HMODULE module = LoadLibraryA("d3dcompiler_47.dll");
-                static pD3DCompile compile =
-                    module ? reinterpret_cast<pD3DCompile>(GetProcAddress(module, "D3DCompile")) : nullptr;
+#ifdef PERLIN_RUNTIME_DXC
+    namespace {
+        bool CompileModernDxil(const std::string& hlsl, const char* legacyProfile,
+                               std::vector<uint8_t>& bytes, std::string& error) {
+            using Microsoft::WRL::ComPtr;
+            static const auto create = []() -> DxcCreateInstanceProc {
+                std::wstring path(32768, L'\0');
+                const DWORD length =
+                    GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+                if (!length || length >= path.size())
+                    return nullptr;
+                path.resize(length);
+                const auto dll = std::filesystem::path(path).parent_path() / L"dxcompiler.dll";
+                // Keep the DLL loaded for the lifetime of all compiler objects.
+                const HMODULE module = LoadLibraryExW(
+                    dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+                return module ? reinterpret_cast<DxcCreateInstanceProc>(
+                                    GetProcAddress(module, "DxcCreateInstance"))
+                              : nullptr;
+            }();
+            if (!create)
+                return false;
+            ComPtr<IDxcCompiler3> compiler;
+            if (FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(compiler.GetAddressOf()))))
+                return false;
+            const wchar_t profile[] = {static_cast<wchar_t>(legacyProfile[0]),
+                                       static_cast<wchar_t>(legacyProfile[1]),
+                                       L'_',
+                                       L'6',
+                                       L'_',
+                                       L'0',
+                                       L'\0'};
+            LPCWSTR args[] = {L"-E", L"main", L"-T", profile, L"-HV", L"2018", L"-O3"};
+            const DxcBuffer input{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
+            ComPtr<IDxcResult> result;
+            if (FAILED(compiler->Compile(&input, args, static_cast<UINT32>(std::size(args)), nullptr,
+                                         IID_PPV_ARGS(result.GetAddressOf()))) ||
+                !result)
+                return false;
+            HRESULT status = E_FAIL;
+            if (FAILED(result->GetStatus(&status)) || FAILED(status)) {
+                ComPtr<IDxcBlobUtf8> errors;
+                if (SUCCEEDED(
+                        result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(errors.GetAddressOf()), nullptr)) &&
+                    errors)
+                    error.assign(errors->GetStringPointer(), errors->GetStringLength());
+                return false;
+            }
+            ComPtr<IDxcBlob> object;
+            if (FAILED(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(object.GetAddressOf()), nullptr)) ||
+                !object)
+                return false;
+            const auto* data = static_cast<const uint8_t*>(object->GetBufferPointer());
+            if (!data || object->GetBufferSize() <= 32)
+                return false;
+            bytes.assign(data, data + object->GetBufferSize());
+            return true;
+        }
+    }
 #endif
-                if (!compile) {
-                    error = "d3dcompiler_47.dll is not available";
-                    return false;
-                }
 
-                std::filesystem::path cacheFile;
-                {
-                    uint64_t h = 1469598103934665603ull;
-                    for (unsigned char c : hlsl) {
-                        h ^= c;
-                        h *= 1099511628211ull;
-                    }
-                    h ^= stage == Stage::Compute ? 0x2545f4914f6cdd1dull
-                         : fragment              ? 0x9e3779b97f4a7c15ull
-                                                 : 0x517cc1b727220a95ull;
-                    char name[48];
-                    std::snprintf(name, sizeof(name), "%016llx_%zx.dxbc", static_cast<unsigned long long>(h),
-                                  hlsl.size());
-                    std::error_code ec;
-                    const std::filesystem::path dir =
-                        std::filesystem::temp_directory_path(ec) / "perlin_dxbc_cache2";
-                    if (!ec)
-                        std::filesystem::create_directories(dir, ec);
-                    if (!ec) {
-                        cacheFile = dir / name;
-                        std::ifstream in(cacheFile, std::ios::binary);
-                        if (in) {
-                            std::vector<uint8_t> bytes;
-                            file::ReadRest(in, bytes);
-                            if (bytes.size() > 32) {
-                                dxbc = std::move(bytes);
-                                return true;
-                            }
+    DxbcCompiler SystemDxbcCompiler(bool modern) {
+#ifdef _WIN32
+#ifndef PERLIN_RUNTIME_DXC
+        if (modern)
+            return {};
+#endif
+        return [modern](const std::string& hlsl, Stage stage, std::vector<uint8_t>& dxbc,
+                        std::string& error) -> bool {
+            const bool fragment = stage == Stage::Fragment;
+            const char* profile = stage == Stage::TessControl      ? "hs_5_1"
+                                  : stage == Stage::TessEvaluation ? "ds_5_1"
+                                  : stage == Stage::Geometry       ? "gs_5_1"
+                                  : stage == Stage::Compute        ? "cs_5_1"
+                                  : fragment                       ? "ps_5_1"
+                                                                   : "vs_5_1";
+#ifdef PERLIN_UWP
+            static pD3DCompile compile = &D3DCompile;
+#else
+            static HMODULE module = LoadLibraryA("d3dcompiler_47.dll");
+            static pD3DCompile compile =
+                module ? reinterpret_cast<pD3DCompile>(GetProcAddress(module, "D3DCompile")) : nullptr;
+#endif
+            std::filesystem::path cacheFile;
+            {
+                uint64_t h = 1469598103934665603ull;
+                for (unsigned char c : hlsl) {
+                    h ^= c;
+                    h *= 1099511628211ull;
+                }
+                for (const char* c = profile; *c; ++c) {
+                    h ^= static_cast<unsigned char>(*c);
+                    h *= 1099511628211ull;
+                }
+                char name[48];
+                std::snprintf(name, sizeof(name), "%016llx_%zx.dxbc", static_cast<unsigned long long>(h),
+                              hlsl.size());
+                std::error_code ec;
+                const std::filesystem::path dir =
+                    std::filesystem::temp_directory_path(ec) /
+                    (modern ? "perlin_d3d_shader_cache3_dxc" : "perlin_d3d_shader_cache3_fxc");
+                if (!ec)
+                    std::filesystem::create_directories(dir, ec);
+                if (!ec) {
+                    cacheFile = dir / name;
+                    std::ifstream in(cacheFile, std::ios::binary);
+                    if (in) {
+                        std::vector<uint8_t> bytes;
+                        file::ReadRest(in, bytes);
+                        if (bytes.size() > 32) {
+                            dxbc = std::move(bytes);
+                            return true;
                         }
                     }
                 }
-                const auto store = [&]() {
-                    if (cacheFile.empty())
-                        return;
-                    std::ofstream out(cacheFile, std::ios::binary | std::ios::trunc);
-                    out.write(reinterpret_cast<const char*>(dxbc.data()),
-                              static_cast<std::streamsize>(dxbc.size()));
-                };
-                const auto run = [&](const std::string& text, UINT flags, std::string& err) -> bool {
-                    ID3DBlob* code = nullptr;
-                    ID3DBlob* messages = nullptr;
-                    const HRESULT hr = compile(text.data(), text.size(), "javapack", nullptr, nullptr, "main",
-                                               stage == Stage::Compute ? "cs_5_1"
-                                               : fragment              ? "ps_5_1"
-                                                                       : "vs_5_1",
-                                               flags, 0, &code, &messages);
-                    if (FAILED(hr) || !code) {
-                        err = messages ? std::string(static_cast<const char*>(messages->GetBufferPointer()),
-                                                     messages->GetBufferSize())
-                                       : "D3DCompile failed";
+            }
+            const auto store = [&]() {
+                if (cacheFile.empty())
+                    return;
+                std::ofstream out(cacheFile, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(dxbc.data()),
+                          static_cast<std::streamsize>(dxbc.size()));
+            };
+#ifdef PERLIN_RUNTIME_DXC
+            if (modern) {
+                std::string modernError;
+                if (CompileModernDxil(hlsl, profile, dxbc, modernError)) {
+                    store();
+                    return true;
+                }
+                error = modernError.empty() ? "DXC compiler unavailable" : modernError.substr(0, 1200);
+                return false;
+            }
+#endif
+            if (!compile) {
+                error = "d3dcompiler_47.dll is not available";
+                return false;
+            }
+            const auto run = [&](const std::string& text, UINT flags, std::string& err) -> bool {
+                ID3DBlob* code = nullptr;
+                ID3DBlob* messages = nullptr;
+                const HRESULT hr = compile(text.data(), text.size(), "javapack", nullptr, nullptr, "main",
+                                           profile, flags, 0, &code, &messages);
+                if (FAILED(hr) || !code) {
+                    err = messages ? std::string(static_cast<const char*>(messages->GetBufferPointer()),
+                                                 messages->GetBufferSize())
+                                   : "D3DCompile failed";
 
-                        std::string errors;
-                        size_t at = 0;
-                        while (at < err.size()) {
-                            size_t end = err.find('\n', at);
-                            if (end == std::string::npos)
-                                end = err.size();
-                            const std::string line = err.substr(at, end - at);
-                            if (line.contains("error") && errors.size() < 1200)
-                                errors += line + "\n";
-                            at = end + 1;
-                        }
-                        if (!errors.empty())
-                            err = errors;
-                        if (err.size() > 1200)
-                            err.resize(1200);
-                        if (messages)
-                            messages->Release();
-                        if (code)
-                            code->Release();
-                        return false;
+                    std::string errors;
+                    size_t at = 0;
+                    while (at < err.size()) {
+                        size_t end = err.find('\n', at);
+                        if (end == std::string::npos)
+                            end = err.size();
+                        const std::string line = err.substr(at, end - at);
+                        if (line.contains("error") && errors.size() < 1200)
+                            errors += line + "\n";
+                        at = end + 1;
                     }
-                    const uint8_t* p = static_cast<const uint8_t*>(code->GetBufferPointer());
-                    dxbc.assign(p, p + code->GetBufferSize());
-                    code->Release();
+                    if (!errors.empty())
+                        err = errors;
+                    if (err.size() > 1200)
+                        err.resize(1200);
                     if (messages)
                         messages->Release();
-                    return true;
-                };
-
-                std::string looped;
-                looped.reserve(hlsl.size() + 4096);
-                for (size_t at = 0; at < hlsl.size();) {
-                    const size_t nl = hlsl.find('\n', at);
-                    const size_t end = nl == std::string::npos ? hlsl.size() : nl + 1;
-                    const size_t first = hlsl.find_first_not_of(" \t", at);
-                    if (first != std::string::npos && first < end &&
-                        (hlsl.compare(first, 5, "for (") == 0 || hlsl.compare(first, 7, "while (") == 0))
-                        looped.append(hlsl, at, first - at).append("[loop] ");
-                    else
-                        looped.append(hlsl, at,
-                                      first == std::string::npos || first >= end ? end - at : first - at);
-                    if (first != std::string::npos && first < end)
-                        looped.append(hlsl, first, end - first);
-                    at = end;
+                    if (code)
+                        code->Release();
+                    return false;
                 }
-                std::string first, second, third;
-
-                if (run(looped, D3DCOMPILE_OPTIMIZATION_LEVEL3, first) ||
-                    run(looped, D3DCOMPILE_OPTIMIZATION_LEVEL1, second) ||
-                    run(hlsl, D3DCOMPILE_OPTIMIZATION_LEVEL3, third)) {
-                    store();
-                    return true;
-                }
-
-                std::string fourth;
-                if (run(hlsl, D3DCOMPILE_SKIP_OPTIMIZATION, fourth)) {
-                    store();
-                    return true;
-                }
-                error = first + (second.empty() || second == first ? "" : "\n(level 1) " + second) +
-                        (third.empty() ? "" : "\n(unrolled) " + third) +
-                        (fourth.empty() ? "" : "\n(without optimization) " + fourth);
-                return false;
+                const uint8_t* p = static_cast<const uint8_t*>(code->GetBufferPointer());
+                dxbc.assign(p, p + code->GetBufferSize());
+                code->Release();
+                if (messages)
+                    messages->Release();
+                return true;
             };
+
+            std::string looped;
+            looped.reserve(hlsl.size() + 4096);
+            for (size_t at = 0; at < hlsl.size();) {
+                const size_t nl = hlsl.find('\n', at);
+                const size_t end = nl == std::string::npos ? hlsl.size() : nl + 1;
+                const size_t first = hlsl.find_first_not_of(" \t", at);
+                if (stage != Stage::TessControl && first != std::string::npos && first < end &&
+                    (hlsl.compare(first, 5, "for (") == 0 || hlsl.compare(first, 7, "while (") == 0))
+                    looped.append(hlsl, at, first - at).append("[loop] ");
+                else
+                    looped.append(hlsl, at,
+                                  first == std::string::npos || first >= end ? end - at : first - at);
+                if (first != std::string::npos && first < end)
+                    looped.append(hlsl, first, end - first);
+                at = end;
+            }
+            std::string first, second, third;
+
+            if (run(looped, D3DCOMPILE_OPTIMIZATION_LEVEL3, first) ||
+                run(looped, D3DCOMPILE_OPTIMIZATION_LEVEL1, second) ||
+                run(hlsl, D3DCOMPILE_OPTIMIZATION_LEVEL3, third)) {
+                store();
+                return true;
+            }
+
+            std::string fourth;
+            if (run(hlsl, D3DCOMPILE_SKIP_OPTIMIZATION, fourth)) {
+                store();
+                return true;
+            }
+            error = first + (second.empty() || second == first ? "" : "\n(level 1) " + second) +
+                    (third.empty() ? "" : "\n(unrolled) " + third) +
+                    (fourth.empty() ? "" : "\n(without optimization) " + fourth);
+            return false;
+        };
 #else
         return {};
 #endif

@@ -1,4 +1,6 @@
+#include "client/systems/blocks/BlockTextureResample.hpp"
 #include "client/systems/blocks/TextureSources.hpp"
+#include "client/systems/blocks/RayTextureSet.hpp"
 #include "client/systems/blocks/BlockLibrary.hpp"
 #include "client/systems/blocks/AnimationFrame.hpp"
 #include "client/systems/resources/ServerBlocks.hpp"
@@ -41,12 +43,19 @@ namespace perlin {
 
     int BlockLibrary::NewTile() {
         const int t = nextTile++;
-        atlas.resize(static_cast<size_t>(nextTile) * tilePx * tilePx * 4, 0);
+        const size_t tileBytes = static_cast<size_t>(tilePx) * tilePx * 4;
+        const size_t bytes = static_cast<size_t>(nextTile) * tileBytes;
+        // More than the vanilla blocks need. What is not used yet is never written.
+        constexpr int kRoom = 2048;
+        if (bytes > atlas.capacity())
+            atlas.reserve(static_cast<size_t>(nextTile + kRoom - 1) / kRoom * kRoom * tileBytes);
+        atlas.resize(bytes, 0);
         return t;
     }
 
     void BlockLibrary::SetTexturePack(bool active) {
-        int widest = 16;
+        // A block shows half of a flowing liquid's frame, and those of the original are 32 pixels wide.
+        int widest = active ? 16 : 32;
         if (active) {
             static const char* const kProbe[] = {
                 "stone",   "dirt",   "cobblestone", "planks_oak",         "sand",     "grass_side", "log_oak",
@@ -66,51 +75,6 @@ namespace perlin {
             size <<= 1;
         tilePx = size;
         Log("textures", "pack={} tile={}px", (active ? texturePack.Description() : "<vanilla>"), size);
-    }
-
-    namespace {
-        void ResampleFrame(const unsigned char* data, int w, int h, size_t stride, int size, uint8_t* out) {
-            for (int y = 0; y < size; y++) {
-                for (int x = 0; x < size; x++) {
-                    unsigned char avg[4];
-                    const unsigned char* src = avg;
-                    if (w <= size || h <= size) {
-                        const int sx = std::min(w - 1, static_cast<int>((int64_t)x * w / size));
-                        const int sy = std::min(h - 1, static_cast<int>((int64_t)y * h / size));
-                        src = data + (static_cast<size_t>(sy) * stride + sx) * 4;
-                    } else {
-                        const int x0 = static_cast<int>((int64_t)x * w / size),
-                                  x1 = std::max(x0 + 1, static_cast<int>((int64_t)(x + 1) * w / size));
-                        const int y0 = static_cast<int>((int64_t)y * h / size),
-                                  y1 = std::max(y0 + 1, static_cast<int>((int64_t)(y + 1) * h / size));
-                        double r = 0, g = 0, b = 0, a = 0;
-                        int n = 0;
-                        for (int yy = y0; yy < y1 && yy < h; yy++)
-                            for (int xx = x0; xx < x1 && xx < w; xx++) {
-                                const unsigned char* p = data + (static_cast<size_t>(yy) * stride + xx) * 4;
-                                r += p[0] * p[3];
-                                g += p[1] * p[3];
-                                b += p[2] * p[3];
-                                a += p[3];
-                                n++;
-                            }
-                        if (a > 0) {
-                            avg[0] = static_cast<unsigned char>(r / a + 0.5);
-                            avg[1] = static_cast<unsigned char>(g / a + 0.5);
-                            avg[2] = static_cast<unsigned char>(b / a + 0.5);
-                        } else {
-                            avg[0] = avg[1] = avg[2] = 0;
-                        }
-                        avg[3] = n ? static_cast<unsigned char>(a / n + 0.5) : 0;
-                    }
-                    uint8_t* d = out + (static_cast<size_t>(y) * size + x) * 4;
-                    d[0] = src[0];
-                    d[1] = src[1];
-                    d[2] = src[2];
-                    d[3] = src[3];
-                }
-            }
-        }
     }
 
     int BlockLibrary::GlassTile(int baseTile, int mode, int) const {
@@ -219,14 +183,15 @@ namespace perlin {
 
     std::vector<uint8_t> BlockLibrary::FoliageFlags() const {
         std::vector<uint8_t> flags;
-        const auto has = [](const std::string& s, const char* part) {
+        const auto has = [](std::string_view s, const char* part) {
             return s.contains(part);
         };
         const auto mark = [&](const std::string& path, int tile) {
             if (tile < 0)
                 return;
             const size_t slash = path.rfind('/');
-            const std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+            const std::string_view name =
+                std::string_view(path).substr(slash == std::string::npos ? 0 : slash + 1);
             uint8_t kind = 0;
             if (has(name, "leaves") || name.starts_with("vine") || has(name, "cave_vines") ||
                 has(name, "weeping_vines") || has(name, "twisting_vines"))
@@ -244,8 +209,20 @@ namespace perlin {
             if (has(name, "melon_stem") || has(name, "pumpkin_stem") || has(name, "cocoa") ||
                 has(name, "nether_wart") || has(name, "_cake"))
                 kind = 0;
-            if (!kind)
+            // Low nibble: foliage. High nibble: conservative material hint for
+            // built-in lighting. Avoid reflective ores, foliage and arbitrary
+            // custom names. This is not a texture-set MER/PBR decoder.
+            uint8_t material = 0;
+            if (!kind && (name == "iron_block" || name == "gold_block" || name == "copper_block" ||
+                          name == "netherite_block"))
+                material = 1;
+            else if (!kind && (name == "diamond_block" || name == "emerald_block" ||
+                               name == "amethyst_block" || name == "packed_ice" || name == "blue_ice" ||
+                               name == "obsidian" || name == "crying_obsidian"))
+                material = 2;
+            if (!kind && !material)
                 return;
+            kind |= static_cast<uint8_t>(material << 4);
             if (flags.size() <= static_cast<size_t>(tile))
                 flags.resize(static_cast<size_t>(tile) + 1, 0);
             flags[static_cast<size_t>(tile)] = kind;
@@ -286,21 +263,58 @@ namespace perlin {
         }
         const auto tries = BlockTextureCandidates(stem, fancy);
         TexturePack& pack = texturePack;
-        for (const std::string& dir : serverPacks.Directories()) {
-            for (auto& t : tries) {
-                source = serverTextureReads.Read(dir + "/" + t, scratch, LoadTexture);
-                if (source)
-                    break;
-            }
-            if (source)
-                break;
+        const auto generation = serverPacks.Generation();
+        if (!texturePackDirsValid || texturePackGeneration != generation) {
+            serverTextureReads.Clear();
+            serverTextureIndex.Clear();
+            texturePackDirs = serverPacks.Directories();
+            texturePackGeneration = generation;
+            texturePackDirsValid = true;
         }
+        raymaterials::Maps maps;
+        const auto readSet = [&](const std::string& path, auto&& read, auto&& load) {
+            if (cropped || path.empty())
+                return;
+            std::string jsonText;
+            if (read(path.substr(0, path.rfind('.')) + ".texture_set.json", jsonText)) {
+                const auto dir = path.substr(0, path.find_last_of("/\\") + 1);
+                maps = raymaterials::Decode(jsonText, [&](const std::string& file, Texture& image) {
+                    return load(dir + file, image);
+                });
+            }
+        };
+        source = serverTextureIndex.Resolve(
+            std::string(fancy ? "f:" : "o:") + stem, texturePackDirs, tries, [&](const std::string& path) {
+                const auto* img = serverTextureReads.Read(path, scratch, LoadTexture);
+                if (img &&
+                    serverTextureIndex.MaybeContains(path.substr(0, path.rfind('.')) + ".texture_set.json"))
+                    readSet(
+                        path,
+                        [](const auto& fileName, auto& text) {
+                            return file::Read(fileName, text);
+                        },
+                        LoadTexture);
+                return img;
+            });
         if (!source && pack.Active()) {
-            std::string key = "pack-candidates/";
+            // Cropped assets share a source image. Each whole tile also needs
+            // its matching layer and path to resolve material maps.
+            std::string cacheKey = cropped ? "pack-candidates/crops/" : "pack-candidates/tiles/" + key + "|";
             for (const auto& t : tries)
-                key += t + "|";
-            source = localTextureReads.Read(key, scratch, [&](const std::string&, Texture& dst) {
-                return pack.LoadCandidates(tries, dst);
+                cacheKey += t + "|";
+            source = localTextureReads.Read(cacheKey, scratch, [&](const std::string&, Texture& dst) {
+                TexturePack::Match match{};
+                if (!pack.LoadCandidates(tries, dst, &match))
+                    return false;
+                readSet(
+                    match.path,
+                    [&](const auto& path, auto& text) {
+                        return pack.LayerReadText(match.layer, path, text);
+                    },
+                    [&](const auto& path, Texture& image) {
+                        return pack.LayerLoad(match.layer, path, image);
+                    });
+                return true;
             });
         }
         if (!source)
@@ -317,14 +331,15 @@ namespace perlin {
             return 0;
         }
         if (cropped) {
-            tex = CropBlockTexture(*source, crop);
+            const bool squareSheet = fetchingGeometry && crop[2] - crop[0] == crop[3] - crop[1];
+            tex = CropBlockTexture(*source, crop, flipbook != nullptr, squareSheet);
             source = &tex;
         }
-        return StoreTile(pngRelPath, *source, flipbook);
+        return StoreTile(pngRelPath, *source, flipbook, maps.Empty() ? nullptr : &maps);
     }
 
     int BlockLibrary::StoreTile(const std::string& pngRelPath, const Texture& source,
-                                const Flipbook* flipbook) {
+                                const Flipbook* flipbook, const raymaterials::Maps* maps) {
         auto& tiles = flipbook ? tileByFlipbook : tileByPng;
         const auto& key = flipbook ? flipbook->atlasTile : pngRelPath;
         if (const auto it = tiles.find(key); it != tiles.end())
@@ -397,7 +412,10 @@ namespace perlin {
         alpha.frame = static_cast<float>(frameOpaque) / static_cast<float>(4 * (kTilePx - 1));
         alpha.holeFrac = 1.0f - static_cast<float>(opaqueAll) / static_cast<float>(kTilePx * kTilePx);
         SetAlpha(tile, alpha);
-        if (anim.order.size() <= 1) {
+        // Identical color images may have different material maps.
+        if (maps)
+            rayMaterials.Add(tile, *maps);
+        else if (anim.order.size() <= 1) {
             uint64_t hash = 1469598103934665603ull;
             const uint64_t* words = reinterpret_cast<const uint64_t*>(tilePixels);
             const size_t count = static_cast<size_t>(kTilePx) * kTilePx / 2;
@@ -592,6 +610,7 @@ namespace perlin {
         nextTile = 1;
         synthTiles.clear();
         atlas.clear();
+        rayMaterials = {};
         tileByPng.clear();
         tileByFlipbook.clear();
         tileByHash.clear();
@@ -599,6 +618,9 @@ namespace perlin {
         baseTints.clear();
         geometry.Clear();
         serverTextureReads.Clear();
+        serverTextureIndex.Clear();
+        texturePackDirs.clear();
+        texturePackDirsValid = false;
         localTextureReads.Clear();
         customCtx = CustomContext{};
         geometryTried = false;
@@ -610,27 +632,22 @@ namespace perlin {
         std::ranges::fill(localLook, nullptr);
     }
 
-    namespace {
-        BlockPalette& AppearancePalette() {
-            return BlockPalette::Instance();
-        }
-    }
     std::string BlockLibrary::RuntimeBlockName(int32_t runtimeId) const {
-        auto& palette = AppearancePalette();
-        return palette.RuntimeName(runtimeId);
+        return BlockPalette::Instance().RuntimeName(runtimeId);
     }
 
     const BlockAppearance& BlockLibrary::Look(int32_t localId) const {
         static BlockAppearance fallback;
-        if (localId <= 0 || localId >= static_cast<int32_t>(BlockPalette::kMaxLocal))
+        if (localId <= 0 || localId >= static_cast<int32_t>(BlockRegistry::kCapacity))
             return fallback;
         std::lock_guard<std::mutex> lookLock(lookMutex);
         if (localLook.empty())
-            localLook.assign(BlockPalette::kMaxLocal, nullptr);
+            localLook.assign(BlockRegistry::kCapacity, nullptr);
         const BlockAppearance*& cached = localLook[static_cast<size_t>(localId)];
         if (cached)
             return *cached;
-        std::string name = AppearancePalette().Name(static_cast<uint16_t>(localId));
+        const auto& registry = BlockRegistry::Instance();
+        std::string name = registry.Name(static_cast<uint16_t>(localId));
         if (name.empty()) {
             if (!unknownLogged[localId]) {
                 unknownLogged[localId] = true;
@@ -638,7 +655,7 @@ namespace perlin {
                     fprintf(f,
                             "unknown network block id %d (no vanilla definition produces this hash; "
                             "custom block or newer game data than mojang-blocks.json)\n",
-                            AppearancePalette().NetworkId(static_cast<uint16_t>(localId)));
+                            registry.Hash(static_cast<uint16_t>(localId)));
                     fclose(f);
                 }
             }
@@ -677,8 +694,10 @@ namespace perlin {
     }
 
     const BlockAppearance* BlockLibrary::LookByName(const std::string& name) const {
+        std::unique_lock<std::mutex> lookLock(lookMutex);
         auto it = appearances.find(name);
         if (it == appearances.end()) {
+            lookLock.unlock();
             if (name.contains(':') && !name.starts_with("minecraft:"))
                 ServerBlocks::Instance().Want(name, ServerBlocks::kNoChunk, 0);
             return nullptr;

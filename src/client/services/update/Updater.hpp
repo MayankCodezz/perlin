@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <vector>
+#include <utility>
 
 namespace perlin::update {
     enum class State {
@@ -18,17 +20,26 @@ namespace perlin::update {
         float progress = 0;
         std::string latest;
         std::string message;
+        bool manual = false;
     };
 
     bool Supported();
 
     std::string BuildLabel();
+    // Published builds count up. 0 for the others.
+    int BuildNumber();
 
-    void OnStartup();
+    bool RecoverySuggested();
+    bool RecoverPrevious();
+    void StartupComplete();
 
     void Start(bool enabled);
     Status Current();
+    using UpdateChoices = std::vector<std::pair<int, std::string>>;
+    UpdateChoices Choices();
+    void Select(int choice);
 
+    bool InstallPending();
     bool Act();
 
     void OnExit();

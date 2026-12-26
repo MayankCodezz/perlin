@@ -87,12 +87,23 @@
     Module.FS.writeFile(path, bytes);
   }
 
+  function fileStamp(stat) { return stat.size + ':' + (+stat.mtime); }
+
   async function restoreState(db) {
     await cursorAll(db, STATE_STORE, function (key, value) {
+      var path = DATA_DIR + '/' + key;
       try {
-        writeFile(DATA_DIR + '/' + key, new Uint8Array(value.bytes));
-        lastSaved[key] = value.stamp;
+        writeFile(path, new Uint8Array(value.bytes));
+        lastSaved[key] = fileStamp(Module.FS.stat(path));
       } catch (e) {}
+    });
+  }
+
+  // Stamps have whole seconds: the engine could change a file in the second in which it was restored.
+  function distrustFreshStamps() {
+    var second = ':' + Math.floor(Date.now() / 1000);
+    Object.keys(lastSaved).forEach(function (rel) {
+      if (lastSaved[rel].endsWith(second)) lastSaved[rel] = '';
     });
   }
 
@@ -108,7 +119,7 @@
       var stat;
       try { stat = Module.FS.stat(full); } catch (e) { return; }
       if (isDirectory(stat.mode)) walk(full, rel, out);
-      else out.push({ rel: rel, full: full, stamp: stat.size + ':' + (+stat.mtime) });
+      else out.push({ rel: rel, full: full, stamp: fileStamp(stat) });
     });
   }
 
@@ -140,7 +151,7 @@
       changed.forEach(function (f) {
         try {
           var bytes = Module.FS.readFile(f.full);
-          store.put({ bytes: bytes.slice().buffer, stamp: f.stamp }, f.rel);
+          store.put({ bytes: bytes.buffer, stamp: f.stamp }, f.rel);
           written.push(f);
         } catch (e) {}
       });
@@ -197,13 +208,11 @@
     wanted.forEach(function (p) { wantedSet[p] = 1; });
 
     var cached = {};
-    var cachedCount = 0;
     setStatus('Loading cached assets...');
     await cursorAll(db, FILE_STORE, function (key, value) {
-      if (!wantedSet[key] || value.ref !== manifest.ref) return;
-      writeFile(SAMPLES_REPO + '/' + key, new Uint8Array(value.bytes));
+      if (value.ref !== manifest.ref) return;
+      if (wantedSet[key]) writeFile(SAMPLES_REPO + '/' + key, new Uint8Array(value.bytes));
       cached[key] = 1;
-      cachedCount++;
     });
 
     var missing = wanted.filter(function (p) { return !cached[p]; });
@@ -217,7 +226,7 @@
         flushing = flushing.then(async function () {
           var tx = db.transaction(FILE_STORE, 'readwrite');
           var store = tx.objectStore(FILE_STORE);
-          batch.forEach(function (item) { store.put({ bytes: item.bytes.slice().buffer, ref: manifest.ref }, item.path); });
+          batch.forEach(function (item) { store.put({ bytes: item.bytes.buffer, ref: manifest.ref }, item.path); });
           await transactionDone(tx);
         }).catch(function () {});
       }
@@ -252,6 +261,7 @@
     }
     writeFile(DATA_DIR + '/bedrock-samples/.ready3', new Uint8Array(0));
     setProgress(-1);
+    return { manifest: manifest, cached: cached };
   }
 
   function hasFile(path) {
@@ -299,7 +309,7 @@
   }
 
   async function ensureClientAssets() {
-    var baseReady = hasFile(DATA_DIR + '/assets/.ready13') && hasFile(DATA_DIR + '/assets/weather_rain.png') &&
+    var baseReady = hasFile(DATA_DIR + '/assets/.ready16') && hasFile(DATA_DIR + '/assets/weather_rain.png') &&
         hasFile(DATA_DIR + '/assets/weather_snow.png') && hasFile(DATA_DIR + '/fonts/unifont.hex') &&
         hasFile(DATA_DIR + '/font/ascii.png') && hasFile(DATA_DIR + '/font/accented.png');
     if (baseReady && programmerArtReady()) return;
@@ -331,13 +341,10 @@
     writeFile(DATA_DIR + '/fonts/client.jar', bytes);
   }
 
-  async function fetchSoundsInBackground(db) {
+  async function fetchSoundsInBackground(db, samples) {
     try {
-      var manifest = await (await fetch('assets-manifest.json', { cache: 'no-cache' })).json();
-      var queue = manifest.files.sounds.slice();
-      var stored = {};
-      await cursorAll(db, FILE_STORE, function (key, value) { if (value.ref === manifest.ref) stored[key] = 1; });
-      queue = queue.filter(function (p) { return !stored[p]; });
+      var manifest = samples.manifest;
+      var queue = manifest.files.sounds.filter(function (p) { return !samples.cached[p]; });
       var next = 0;
       var failed = 0;
       async function worker() {
@@ -346,7 +353,7 @@
           try {
             var bytes = await fetchWithRetry(cdnUrl(manifest, path), rawUrl(manifest, path));
             var tx = db.transaction(FILE_STORE, 'readwrite');
-            tx.objectStore(FILE_STORE).put({ bytes: bytes.slice().buffer, ref: manifest.ref }, path);
+            tx.objectStore(FILE_STORE).put({ bytes: bytes.buffer, ref: manifest.ref }, path);
             await transactionDone(tx);
           } catch (e) { failed++; }
         }
@@ -615,7 +622,7 @@
       setStatus('Restoring saved data...');
       await restoreState(db);
       var withSounds = await soundsCached(db);
-      await Promise.all([
+      var prepared = await Promise.all([
         ensureSamples(db, withSounds),
         ensureClientAssets().catch(function (e) {
           console.warn('client assets unavailable: ' + e);
@@ -629,7 +636,7 @@
       firstFrame = new Promise(function (resolve) { Module['onFirstFrame'] = resolve; });
       firstFrame.then(function () {
         bootEl.hidden = true;
-        if (!withSounds) fetchSoundsInBackground(db);
+        if (!withSounds) fetchSoundsInBackground(db, prepared[0]);
       });
       setInterval(saveState, 5000);
       window.addEventListener('pagehide', saveState);
@@ -639,6 +646,7 @@
       Module.perlinAuthRelay = relays[0];
       Module.perlinSignalingRelay = relays[1];
       console.info('[web] presentation bridge v3 (canvas backing verification, browser queue completion)');
+      distrustFreshStamps();
       Module.callMain(['--nethernet']);
     } catch (e) {
       setProgress(-1);

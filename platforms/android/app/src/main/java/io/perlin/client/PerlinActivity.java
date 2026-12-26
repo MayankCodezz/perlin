@@ -24,6 +24,9 @@ import android.os.Bundle;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.Display;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -38,6 +41,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 public class PerlinActivity extends SDLActivity {
+    private final CapturedMouse capturedMouse = new CapturedMouse();
     static volatile boolean alive = false;
 
     @Override
@@ -57,6 +61,21 @@ public class PerlinActivity extends SDLActivity {
         try { new File(data, ".nomedia").createNewFile(); }
         catch (java.io.IOException e) { Log.w("Perlin", "could not create media exclusion marker", e); }
         super.onCreate(savedInstanceState);
+        if (mSurface != null) {
+            mSurface.setOnCapturedPointerListener((view, event) -> capturedMouse.forward(event));
+            mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
+                @Override
+                public void surfaceCreated(SurfaceHolder holder) {
+                    requestFastestFrameRate(holder.getSurface());
+                }
+
+                @Override
+                public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+
+                @Override
+                public void surfaceDestroyed(SurfaceHolder holder) {}
+            });
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
@@ -65,19 +84,32 @@ public class PerlinActivity extends SDLActivity {
         handleInstallStatus(getIntent());
     }
 
-    // many 90/120 Hz panels keep an app at 60 Hz unless it asks for a faster mode at the same resolution
-    private void preferFastestDisplayMode() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
-            return;
-        android.view.Display display = getWindowManager().getDefaultDisplay();
-        android.view.Display.Mode current = display.getMode();
-        android.view.Display.Mode best = current;
-        for (android.view.Display.Mode mode : display.getSupportedModes()) {
+    private static Display.Mode fastestDisplayMode(Display display) {
+        Display.Mode current = display.getMode();
+        Display.Mode best = current;
+        for (Display.Mode mode : display.getSupportedModes()) {
             if (mode.getPhysicalWidth() == current.getPhysicalWidth()
                     && mode.getPhysicalHeight() == current.getPhysicalHeight()
                     && mode.getRefreshRate() > best.getRefreshRate())
                 best = mode;
         }
+        return best;
+    }
+
+    // Since Android 15 a game gets 60 Hz, whatever the display mode, until its surface asks for more.
+    private void requestFastestFrameRate(Surface surface) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !surface.isValid())
+            return;
+        float rate = fastestDisplayMode(getWindowManager().getDefaultDisplay()).getRefreshRate();
+        surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        Log.i("Perlin", "requested frame rate " + rate + " Hz");
+    }
+
+    // many 90/120 Hz panels keep an app at 60 Hz unless it asks for a faster mode at the same resolution
+    private void preferFastestDisplayMode() {
+        Display display = getWindowManager().getDefaultDisplay();
+        Display.Mode current = display.getMode();
+        Display.Mode best = fastestDisplayMode(display);
         if (best.getModeId() == current.getModeId()) {
             Log.i("Perlin", "display refresh: " + current.getRefreshRate() + " Hz (already preferred)");
             return;
@@ -125,6 +157,13 @@ public class PerlinActivity extends SDLActivity {
                 }
             }
         });
+    }
+
+    @Override
+    public void onPointerCaptureChanged(boolean hasCapture) {
+        if (!hasCapture)
+            capturedMouse.release();
+        super.onPointerCaptureChanged(hasCapture);
     }
 
     @Override
@@ -286,6 +325,23 @@ public class PerlinActivity extends SDLActivity {
 
     private static final String ACTION_INSTALLED = "io.perlin.client.UPDATE_STATUS";
 
+    // Called on title actions only. Android owns the session after commit,
+    // including across Activity recreation and while confirmation is pending.
+    public boolean updatePending() {
+        try {
+            PackageInstaller installer = getPackageManager().getPackageInstaller();
+            for (PackageInstaller.SessionInfo info : installer.getMySessions()) {
+                if (info.isSealed() && getPackageName().equals(info.getAppPackageName())) {
+                    Log.i("Perlin", "Waiting for APK installation session " + info.getSessionId());
+                    return true;
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w("Perlin", "Cannot query APK installation sessions", e);
+        }
+        return false;
+    }
+
     public boolean installApk(String path) {
         try {
             File apk = new File(path);
@@ -307,6 +363,7 @@ public class PerlinActivity extends SDLActivity {
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT
                         | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
                 PendingIntent pending = PendingIntent.getActivity(this, id, status, flags);
+                Log.i("Perlin", "Submitting APK installation session " + id);
                 session.commit(pending.getIntentSender());
             } catch (Exception failure) {
                 try {
@@ -333,14 +390,25 @@ public class PerlinActivity extends SDLActivity {
         if (intent == null || !ACTION_INSTALLED.equals(intent.getAction()))
             return;
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+        int id = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);
+        Log.i("Perlin", "APK installation session " + id + " status " + status);
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (confirm != null) {
                 confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 try {
                     startActivity(confirm);
+                    return;
                 } catch (RuntimeException e) {
                     Log.w("Perlin", "cannot open install confirmation", e);
+                }
+            }
+            // Without a confirmation UI the pending session cannot make progress.
+            if (id >= 0) {
+                try {
+                    getPackageManager().getPackageInstaller().abandonSession(id);
+                } catch (RuntimeException e) {
+                    Log.w("Perlin", "cannot abandon unconfirmed APK session", e);
                 }
             }
         } else if (status != PackageInstaller.STATUS_SUCCESS) {

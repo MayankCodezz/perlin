@@ -4,7 +4,11 @@
 #include <string>
 #include <string_view>
 
+#include <vector>
+
 namespace perlin::java {
+    bool DownloadTexture(const std::string& texturePath, std::vector<uint8_t>& out);
+
     inline std::string CanonicalUuid(std::string_view uuid) {
         std::string hex;
         for (char c : uuid) {
@@ -118,6 +122,43 @@ namespace perlin::java {
         }
         return result;
     }
+    // Legacy skulls use Owner/SkullOwner.Properties.textures[].Value. Modern
+    // profile components use a list of {name, value} properties instead.
+    inline std::string HeadProfileTexture(const json::Value& root) {
+        for (const char* key : {"SkullOwner", "Owner", "profile", "minecraft:profile"}) {
+            const auto* profile = root.Find(key);
+            if (!profile || !profile->IsObject())
+                continue;
+            const auto* properties = profile->Find("Properties");
+            if (!properties)
+                properties = profile->Find("properties");
+            if (!properties)
+                continue;
+            const auto* entries = properties->IsObject() ? properties->Find("textures") : properties;
+            if (!entries || !entries->IsArray())
+                continue;
+            size_t checked = 0;
+            for (const auto& entry : entries->ArrayOrEmpty()) {
+                if (++checked > 64)
+                    break;
+                if (properties->IsArray()) {
+                    const auto* name = entry.Find("name");
+                    if (!name || name->StringOr("") != "textures")
+                        continue;
+                }
+                const auto* value = entry.Find("Value");
+                if (!value)
+                    value = entry.Find("value");
+                if (value && value->IsString()) {
+                    auto texture = ParseTextures(value->StringOrEmpty(), "").skin;
+                    if (!texture.empty())
+                        return texture;
+                }
+            }
+        }
+        return {};
+    }
+
     inline bool ValidTexturePng(std::string_view bytes, bool cape) {
         if (bytes.size() < 33 || bytes.size() > 2 * 1024 * 1024 ||
             bytes.substr(0, 8) != std::string_view("\x89PNG\r\n\x1a\n", 8) || bytes.substr(12, 4) != "IHDR")

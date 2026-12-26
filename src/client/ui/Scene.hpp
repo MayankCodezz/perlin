@@ -1,4 +1,6 @@
 #pragma once
+#include "client/ui/SceneTarget.hpp"
+
 #include <cstdint>
 #include <initializer_list>
 #include <map>
@@ -62,6 +64,7 @@ namespace perlin::ui {
 
         int kind = Box;
         std::string id;
+        SceneTarget target;
         std::string cls;
         std::string snd;
         std::string vol;
@@ -96,6 +99,7 @@ namespace perlin::ui {
         std::vector<SceneRun> runs;
 
         std::vector<SceneNode> children;
+        std::string animatedWidgetPath;
 
         bool operator==(const SceneNode&) const = default;
     };
@@ -107,6 +111,8 @@ namespace perlin::ui {
         std::vector<SceneNode> nodes;
         std::map<std::string, std::vector<SceneNode>> lists;
 
+        int opacityPercent = 100, textBackdrop = 0;
+        bool contrast = false;
         bool operator==(const Scene&) const = default;
     };
 
@@ -115,6 +121,7 @@ namespace perlin::ui {
     };
 
     bool SceneHasId(const SceneDoc& doc, const std::string& id, bool prefix = false);
+    bool SceneHasTarget(const SceneDoc& doc, const SceneTarget& target);
     bool SceneHasText(const SceneDoc& doc, const std::string& needle);
     std::string DumpScene(const SceneDoc& doc);
 
@@ -126,8 +133,13 @@ namespace perlin::ui {
             stack.push_back(&root);
         }
 
-        SceneNode& Add(SceneNode node);
-        SceneNode& Begin(SceneNode node);
+        SceneNode& Add() {
+            return Current().emplace_back();
+        }
+        SceneNode& Add(SceneNode&& node);
+        SceneNode& Add(const SceneNode& node);
+        SceneNode& Begin();
+        SceneNode& Begin(SceneNode&& node);
         void End();
         int Depth() const {
             return static_cast<int>(stack.size()) - 1;

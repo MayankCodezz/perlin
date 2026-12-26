@@ -4,7 +4,7 @@
 #include "client/systems/config/Options.hpp"
 #include "client/systems/gfx/BedrockLighting.hpp"
 #include "client/systems/input/Zoom.hpp"
-#include "client/systems/model/EntityTracker.hpp"
+#include "client/systems/actor/EntityTracker.hpp"
 #include "client/systems/player/DamageEffect.hpp"
 #include "client/systems/renderer/FrameContext.hpp"
 #include "util/Env.hpp"
@@ -33,10 +33,12 @@ namespace perlin {
         bool frameStatsAway = false;
         std::chrono::steady_clock::time_point frameStatsSettle{};
         std::chrono::steady_clock::time_point paceDeadline{};
+        bool suspended = false;
         std::chrono::steady_clock::time_point webFrameDeadline{};
         int webAppliedCap = -1;
         bool webWaitingForGpu = false;
         uint64_t animationStep = 0;
+        double pausedSeconds = 0.0;
         bool appliedVsync;
 
         DamageEffect damage;
@@ -46,11 +48,6 @@ namespace perlin {
         const bool preview = PERLIN_ENV("PERLIN_PREVIEW") != nullptr;
         std::unique_ptr<Level> previewLevel;
         double previewTicks = frame::kNoonTick;
-        std::string previewShot;
-        double previewWait = 15.0;
-        int previewShotFrames = -1;
-        std::chrono::steady_clock::time_point previewReadyAt = previous;
-        size_t previewLastMeshed = 0;
 
         std::chrono::steady_clock::time_point handLightAt = previous;
         int handSky = 15, handBlock = 0;

@@ -6,14 +6,16 @@ How Perlin runs plugins. What a plugin can call, the manifest, the build steps a
 
 | Platforms | Engine |
 |-----------|--------|
-| Windows x64, Linux, macOS, Android | WasmEdge (wasm32 and wasm64 modules) |
-| Windows on ARM, FreeBSD, iOS, web | wasm3 (wasm32 modules only) |
+| Windows, Linux, macOS, 64-bit Android | Wasmtime, compiles to native code (wasm32 and wasm64 modules) |
+| 32-bit Android, BSD, Xbox, iOS, web | wasm3, an interpreter (wasm32 modules only) |
 
 Ship wasm32 modules if the plugin should run everywhere.
 
+Compiling a module takes from a fraction of a second to a few seconds. The game goes on meanwhile and the plugin stays in the `loading` state. The native code is then kept in `mods/.compiled`, named by the SHA-256 of the module, for the next start. Perlin keeps the 16 modules used last, checks each file before it runs it, and compiles again after an update of the engine or on another processor. Plugins cannot write to that folder.
+
 ## Lifecycle
 
-`ModManager::Start(dir)` scans `dir` for mods. Each mod is a folder (`mods/<name>/`) or a zip (`mods/<name>.zip` or `.perlinmod`), the same way texture packs and shader packs are laid out. A zip may hold the files at its top level or inside one folder; it is unpacked into `mods/.unpacked/<name>/`. Inside, the module is the `.wasm` named by `main` in `manifest.json` (or `mod.json`), or else the first `.wasm` in the folder; `manifest.json` and `pack_icon.png`/`icon.png` (or the manifest's `icon`) are optional. A loose `<name>.wasm` left directly in `mods/` is moved into `mods/<name>/` together with its `<name>.json` (which becomes `manifest.json`) and `<name>.png`. Each module gets its own worker thread and instance.
+`ModManager::Start(dir)` scans `dir` for mods. Each mod is a folder (`mods/<name>/`) or a zip (`mods/<name>.zip` or `.perlinmod`), the same way texture packs and shader packs are laid out. A zip may hold the files at its top level or inside one folder; it is unpacked into `mods/.unpacked/<name>/`. Inside, the module is the `.wasm` named by `main` in `manifest.json` (or `mod.json`), or else the first `.wasm` in the folder; `manifest.json` and `pack_icon.png`/`icon.png` (or the manifest's `icon`) are optional. A loose `<name>.wasm` left directly in `mods/` is moved into `mods/<name>/` together with its `<name>.json` (which becomes `manifest.json`) and `<name>.png`. Each module gets its own instance and worker thread. The worker compiles and loads the module and runs its asynchronous frames and tasks. With the compiling engine, the other events run on the thread of the game, which saves waking another thread each time, and the worker interrupts an event that does not end. The interpreter cannot be interrupted, so there the worker runs every event.
 
 A plugin is in exactly one of these states (`ModInfo::state`):
 
@@ -21,10 +23,12 @@ A plugin is in exactly one of these states (`ModInfo::state`):
 |-------|---------|
 | `approval` | the manifest asks for a dangerous permission the user has not approved; nothing runs |
 | `disabled` | switched off by the user |
-| `loading` | module is being instantiated |
+| `loading` | module is being compiled or instantiated |
 | `running` | loaded and receiving events |
-| `unresponsive` | an event ran past its budget, or loading never finished; the instance was interrupted and its commands, key binds, layers and textures were dropped |
+| `unresponsive` | an event computed longer than its budget, an event or loading never finished; the instance was interrupted and its commands, key binds, layers and textures were dropped |
 | `error` | the module is invalid or `init` failed; `ModInfo::error` has the reason |
+
+Only processor time counts against an event's budget (at least 50 ms). An event that took longer because its worker waited, for example on a busy machine, is logged and the plugin keeps running. An event that has not finished after 2 seconds stops the plugin in every case.
 
 Changing a `.wasm` or its manifest on disk reloads that plugin (`SetAutoReload` turns this off). A failure in one plugin does not stop the others: events are delivered to each plugin separately, and a plugin that blows its time budget is stopped alone.
 

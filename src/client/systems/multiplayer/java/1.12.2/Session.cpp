@@ -25,12 +25,34 @@ namespace perlin::java::session::v1122 {
     }
 
     Packet Session::EncodeInteract(uint32_t target, bool offhand,
-                                   const std::optional<std::array<float, 3>>& point) const {
+                                   const std::optional<std::array<float, 3>>& point, bool) const {
         return Native(java::v1122::InteractEntity(target, HandFor(offhand), point));
     }
 
     Packet Session::EncodeSwing(bool offhand) const {
         return Native(java::v1122::HandPacket(java::v1122::Serverbound::Animation, HandFor(offhand)));
+    }
+
+    std::optional<Packet> Session::EncodeSign(const SignText& sign) const {
+        auto body = SignEditPacket(sign.x, sign.y, sign.z, sign.text, true);
+        if (!sign.front || !body)
+            return std::nullopt;
+        return Native({java::v1122::Serverbound::UpdateSign, std::move(*body)});
+    }
+
+    std::optional<Packet> Session::EncodeBook(const BookState& book, int, bool sign,
+                                              std::string_view author) const {
+        const auto body = BookPayloadBody(book, sign, author);
+        return body ? EncodeShared(0x17, *body) : std::nullopt;
+    }
+
+    Packet Session::EncodeCompletion(uint32_t, std::string_view text,
+                                     const std::optional<std::array<int, 3>>& block) const {
+        java::v1122::Packet packet{java::v1122::Serverbound::TabComplete, {}};
+        packet.body.String(text);
+        packet.body.U8(0); // The text is not assumed to be a command.
+        WriteCompletionTarget(packet.body, block);
+        return Native(std::move(packet));
     }
 
     Packet EncodeUse(const std::optional<BlockHit>& hit, bool offhand) {
@@ -64,6 +86,7 @@ namespace perlin::java::session::v1122 {
         java::v1122::Teleport teleport;
         if (!java::v1122::ReadTeleport(in, previous, teleport))
             return false;
+        WrapRotation(teleport.pose);
         out = {teleport.pose, teleport.id};
         return true;
     }
@@ -73,12 +96,11 @@ namespace perlin::java::session::v1122 {
                 return false;
         return true;
     }
-    bool Session::ReadMetadata(Reader& in, std::string_view type, bool player, bool living,
-                               std::vector<Metadata>& out) const {
+    bool Session::ReadMetadata(Reader& in, const MetadataTarget& target, std::vector<ActorField>& out) const {
         std::vector<java::v1122::MetadataValue> metadata;
         if (!java::v1122::ReadMetadata(in, metadata))
             return false;
-        out = java::v1122::SharedMetadata(metadata, type, player, living);
+        out = ActorFields(metadata, kMetadata1122, target);
         return true;
     }
 }
